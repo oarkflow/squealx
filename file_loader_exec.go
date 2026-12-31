@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// QueryxContext runs a loaded query (or raw SQL) and returns rows.
+// QueryxContext runs a loaded query (or, in non-strict mode, raw SQL) and returns rows.
 func (f *FileLoader) QueryxContext(db *DB, ctx context.Context, query string, args ...any) (*Rows, error) {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -19,7 +19,7 @@ func (f *FileLoader) QueryxContext(db *DB, ctx context.Context, query string, ar
 	return db.QueryxContext(ctx, q, args...)
 }
 
-// QueryRowxContext runs a loaded query (or raw SQL) and returns a single row.
+// QueryRowxContext runs a loaded query (or, in non-strict mode, raw SQL) and returns a single row.
 func (f *FileLoader) QueryRowxContext(db *DB, ctx context.Context, query string, args ...any) *Row {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -32,7 +32,7 @@ func (f *FileLoader) QueryRowxContext(db *DB, ctx context.Context, query string,
 	return db.QueryRowxContext(ctx, q, args...)
 }
 
-// GetContext runs a loaded query (or raw SQL) and scans one row into dest.
+// GetContext runs a loaded query (or, in non-strict mode, raw SQL) and scans one row into dest.
 func (f *FileLoader) GetContext(db *DB, ctx context.Context, dest any, sql string, args ...any) error {
 	q, err := f.sqlFor(db, sql)
 	if err != nil {
@@ -45,7 +45,7 @@ func (f *FileLoader) GetContext(db *DB, ctx context.Context, dest any, sql strin
 	return db.GetContext(ctx, dest, q, args...)
 }
 
-// SelectContext runs a loaded query (or raw SQL) and scans rows into dest.
+// SelectContext runs a loaded query (or, in non-strict mode, raw SQL) and scans rows into dest.
 func (f *FileLoader) SelectContext(db *DB, ctx context.Context, dest any, sql string, args ...any) error {
 	q, err := f.sqlFor(db, sql)
 	if err != nil {
@@ -58,7 +58,7 @@ func (f *FileLoader) SelectContext(db *DB, ctx context.Context, dest any, sql st
 	return db.SelectContext(ctx, dest, q, args...)
 }
 
-// Get runs a loaded query (or raw SQL) and scans one row into dest.
+// Get runs a loaded query (or, in non-strict mode, raw SQL) and scans one row into dest.
 func (f *FileLoader) Get(db *DB, dest any, sql string, args ...any) error {
 	q, err := f.sqlFor(db, sql)
 	if err != nil {
@@ -71,7 +71,7 @@ func (f *FileLoader) Get(db *DB, dest any, sql string, args ...any) error {
 	return db.Get(dest, q, args...)
 }
 
-// Select runs a loaded query (or raw SQL) and scans rows into dest.
+// Select runs a loaded query (or, in non-strict mode, raw SQL) and scans rows into dest.
 func (f *FileLoader) Select(db *DB, dest any, sql string, args ...any) error {
 	q, err := f.sqlFor(db, sql)
 	if err != nil {
@@ -84,7 +84,7 @@ func (f *FileLoader) Select(db *DB, dest any, sql string, args ...any) error {
 	return db.Select(dest, q, args...)
 }
 
-// MustExecContext executes a loaded query (or raw SQL). It panics in strict
+// MustExecContext executes a loaded query (or, in non-strict mode, raw SQL). It panics in strict
 // mode when the query name is unknown.
 func (f *FileLoader) MustExecContext(db *DB, ctx context.Context, sql string, args ...any) sql.Result {
 	q, err := f.sqlFor(db, sql)
@@ -98,7 +98,7 @@ func (f *FileLoader) MustExecContext(db *DB, ctx context.Context, sql string, ar
 	return db.MustExecContext(ctx, q, args...)
 }
 
-// MustExec executes a loaded query (or raw SQL). It panics in strict mode
+// MustExec executes a loaded query (or, in non-strict mode, raw SQL). It panics in strict mode
 // when the query name is unknown.
 func (f *FileLoader) MustExec(db *DB, sql string, args ...any) sql.Result {
 	q, err := f.sqlFor(db, sql)
@@ -112,7 +112,7 @@ func (f *FileLoader) MustExec(db *DB, sql string, args ...any) sql.Result {
 	return db.MustExec(q, args...)
 }
 
-// Exec executes a loaded query (or raw SQL).
+// Exec executes a loaded query (or, in non-strict mode, raw SQL).
 func (f *FileLoader) Exec(db *DB, query string, args ...any) (sql.Result, error) {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -125,7 +125,7 @@ func (f *FileLoader) Exec(db *DB, query string, args ...any) (sql.Result, error)
 	return db.Exec(q, args...)
 }
 
-// ExecContext executes a loaded query (or raw SQL).
+// ExecContext executes a loaded query (or, in non-strict mode, raw SQL).
 func (f *FileLoader) ExecContext(db *DB, ctx context.Context, query string, args ...any) (sql.Result, error) {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -138,11 +138,11 @@ func (f *FileLoader) ExecContext(db *DB, ctx context.Context, query string, args
 	return db.ExecContext(ctx, q, args...)
 }
 
-// Preparex prepares a loaded query (or raw SQL). With WithStmtCache enabled,
+// Preparex prepares a loaded query (or, in non-strict mode, raw SQL). With WithStmtCache enabled,
 // the returned handle is borrowed from the loader's cache; Close is a no-op
 // and the loader closes the underlying statement on reload or CloseStmts.
 func (f *FileLoader) Preparex(db *DB, sql string) (*Stmt, error) {
-	q, err := f.resolveQuery(sql)
+	q, err := f.resolveForDB(db, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -156,11 +156,11 @@ func (f *FileLoader) Preparex(db *DB, sql string) (*Stmt, error) {
 	return db.Preparex(q.Query)
 }
 
-// PreparexContext prepares a loaded query (or raw SQL). With WithStmtCache
+// PreparexContext prepares a loaded query (or, in non-strict mode, raw SQL). With WithStmtCache
 // enabled, the returned handle is borrowed from the loader's cache; Close is a
 // no-op and the loader closes the underlying statement on reload or CloseStmts.
 func (f *FileLoader) PreparexContext(db *DB, ctx context.Context, sql string) (*Stmt, error) {
-	q, err := f.resolveQuery(sql)
+	q, err := f.resolveForDB(db, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +174,7 @@ func (f *FileLoader) PreparexContext(db *DB, ctx context.Context, sql string) (*
 	return db.PreparexContext(ctx, q.Query)
 }
 
-// Prepare prepares a loaded query (or raw SQL).
+// Prepare prepares a loaded query (or, in non-strict mode, raw SQL).
 func (f *FileLoader) Prepare(db *DB, query string) (SQLStmt, error) {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -183,7 +183,7 @@ func (f *FileLoader) Prepare(db *DB, query string) (SQLStmt, error) {
 	return db.Prepare(q)
 }
 
-// PrepareContext prepares a loaded query (or raw SQL).
+// PrepareContext prepares a loaded query (or, in non-strict mode, raw SQL).
 func (f *FileLoader) PrepareContext(db *DB, ctx context.Context, query string) (SQLStmt, error) {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -192,12 +192,12 @@ func (f *FileLoader) PrepareContext(db *DB, ctx context.Context, query string) (
 	return db.PrepareContext(ctx, q)
 }
 
-// PrepareNamed prepares a named statement for a loaded query (or raw SQL). With
+// PrepareNamed prepares a named statement for a loaded query (or, in non-strict mode, raw SQL). With
 // WithStmtCache enabled, the returned handle is borrowed from the loader's
 // cache; Close is a no-op and the loader closes the underlying statement on
 // reload or CloseStmts.
 func (f *FileLoader) PrepareNamed(db *DB, sql string) (*NamedStmt, error) {
-	q, err := f.resolveQuery(sql)
+	q, err := f.resolveForDB(db, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +216,7 @@ func (f *FileLoader) PrepareNamed(db *DB, sql string) (*NamedStmt, error) {
 // loader's cache; Close is a no-op and the loader closes the underlying
 // statement on reload or CloseStmts.
 func (f *FileLoader) PrepareNamedContext(db *DB, ctx context.Context, sql string) (*NamedStmt, error) {
-	q, err := f.resolveQuery(sql)
+	q, err := f.resolveForDB(db, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +230,7 @@ func (f *FileLoader) PrepareNamedContext(db *DB, ctx context.Context, sql string
 	return db.PrepareNamedContext(ctx, q.Query)
 }
 
-// NamedExec executes a loaded query (or raw SQL) with named arguments.
+// NamedExec executes a loaded query (or, in non-strict mode, raw SQL) with named arguments.
 func (f *FileLoader) NamedExec(db *DB, sql string, args any) (sql.Result, error) {
 	q, err := f.sqlFor(db, sql)
 	if err != nil {
@@ -239,7 +239,7 @@ func (f *FileLoader) NamedExec(db *DB, sql string, args any) (sql.Result, error)
 	return db.NamedExec(q, args)
 }
 
-// NamedExecContext executes a loaded query (or raw SQL) with named arguments.
+// NamedExecContext executes a loaded query (or, in non-strict mode, raw SQL) with named arguments.
 func (f *FileLoader) NamedExecContext(db *DB, ctx context.Context, sql string, args any) (sql.Result, error) {
 	q, err := f.sqlFor(db, sql)
 	if err != nil {
@@ -248,10 +248,10 @@ func (f *FileLoader) NamedExecContext(db *DB, ctx context.Context, sql string, a
 	return db.NamedExecContext(ctx, q, args)
 }
 
-// NamedQuery runs a loaded query (or raw SQL) with named arguments. When the
+// NamedQuery runs a loaded query (or, in non-strict mode, raw SQL) with named arguments. When the
 // query declares a `-- connection:` key it must match the database ID.
 func (f *FileLoader) NamedQuery(db *DB, sql string, args any) (*Rows, error) {
-	q, err := f.resolveQuery(sql)
+	q, err := f.resolveForDB(db, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -264,10 +264,10 @@ func (f *FileLoader) NamedQuery(db *DB, sql string, args any) (*Rows, error) {
 	return db.NamedQuery(q.Query, args)
 }
 
-// NamedQueryContext runs a loaded query (or raw SQL) with named arguments.
+// NamedQueryContext runs a loaded query (or, in non-strict mode, raw SQL) with named arguments.
 // When the query declares a `-- connection:` key it must match the database ID.
 func (f *FileLoader) NamedQueryContext(db *DB, ctx context.Context, sql string, args any) (*Rows, error) {
-	q, err := f.resolveQuery(sql)
+	q, err := f.resolveForDB(db, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -280,7 +280,7 @@ func (f *FileLoader) NamedQueryContext(db *DB, ctx context.Context, sql string, 
 	return db.NamedQueryContext(ctx, q.Query, args)
 }
 
-// NamedSelect runs a loaded query (or raw SQL) with named arguments and
+// NamedSelect runs a loaded query (or, in non-strict mode, raw SQL) with named arguments and
 // scans rows into dest.
 func (f *FileLoader) NamedSelect(db *DB, dest any, sql string, args any) error {
 	q, err := f.sqlFor(db, sql)
@@ -290,7 +290,7 @@ func (f *FileLoader) NamedSelect(db *DB, dest any, sql string, args any) error {
 	return db.NamedSelect(dest, q, args)
 }
 
-// NamedGet runs a loaded query (or raw SQL) with named arguments and scans
+// NamedGet runs a loaded query (or, in non-strict mode, raw SQL) with named arguments and scans
 // one row into dest.
 func (f *FileLoader) NamedGet(db *DB, dest any, sql string, args any) error {
 	q, err := f.sqlFor(db, sql)
@@ -300,7 +300,7 @@ func (f *FileLoader) NamedGet(db *DB, dest any, sql string, args any) error {
 	return db.NamedGet(dest, q, args)
 }
 
-// InGet runs a loaded query (or raw SQL) with slice arguments and scans one
+// InGet runs a loaded query (or, in non-strict mode, raw SQL) with slice arguments and scans one
 // row into dest.
 func (f *FileLoader) InGet(db *DB, dest any, sql string, args ...any) error {
 	q, err := f.sqlFor(db, sql)
@@ -310,7 +310,7 @@ func (f *FileLoader) InGet(db *DB, dest any, sql string, args ...any) error {
 	return db.InGet(dest, q, args...)
 }
 
-// InSelect runs a loaded query (or raw SQL) with slice arguments and scans
+// InSelect runs a loaded query (or, in non-strict mode, raw SQL) with slice arguments and scans
 // rows into dest.
 func (f *FileLoader) InSelect(db *DB, dest any, sql string, args ...any) error {
 	q, err := f.sqlFor(db, sql)
@@ -320,7 +320,7 @@ func (f *FileLoader) InSelect(db *DB, dest any, sql string, args ...any) error {
 	return db.InSelect(dest, q, args...)
 }
 
-// InExec executes a loaded query (or raw SQL) with slice arguments.
+// InExec executes a loaded query (or, in non-strict mode, raw SQL) with slice arguments.
 func (f *FileLoader) InExec(db *DB, sql string, args ...any) (sql.Result, error) {
 	q, err := f.sqlFor(db, sql)
 	if err != nil {
@@ -329,7 +329,7 @@ func (f *FileLoader) InExec(db *DB, sql string, args ...any) (sql.Result, error)
 	return db.InExec(q, args...)
 }
 
-// MustInExec executes a loaded query (or raw SQL) with slice arguments. It
+// MustInExec executes a loaded query (or, in non-strict mode, raw SQL) with slice arguments. It
 // panics in strict mode when the query name is unknown.
 func (f *FileLoader) MustInExec(db *DB, sql string, args ...any) sql.Result {
 	q, err := f.sqlFor(db, sql)
@@ -339,7 +339,7 @@ func (f *FileLoader) MustInExec(db *DB, sql string, args ...any) sql.Result {
 	return db.MustInExec(q, args...)
 }
 
-// Queryx runs a loaded query (or raw SQL) and returns rows.
+// Queryx runs a loaded query (or, in non-strict mode, raw SQL) and returns rows.
 func (f *FileLoader) Queryx(db *DB, query string, args ...any) (*Rows, error) {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -352,7 +352,7 @@ func (f *FileLoader) Queryx(db *DB, query string, args ...any) (*Rows, error) {
 	return db.Queryx(q, args...)
 }
 
-// QueryRowx runs a loaded query (or raw SQL) and returns a single row.
+// QueryRowx runs a loaded query (or, in non-strict mode, raw SQL) and returns a single row.
 func (f *FileLoader) QueryRowx(db *DB, query string, args ...any) *Row {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -365,7 +365,7 @@ func (f *FileLoader) QueryRowx(db *DB, query string, args ...any) *Row {
 	return db.QueryRowx(q, args...)
 }
 
-// Query runs a loaded query (or raw SQL) and returns rows.
+// Query runs a loaded query (or, in non-strict mode, raw SQL) and returns rows.
 func (f *FileLoader) Query(db *DB, query string, args ...any) (SQLRows, error) {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -378,7 +378,7 @@ func (f *FileLoader) Query(db *DB, query string, args ...any) (SQLRows, error) {
 	return db.Query(q, args...)
 }
 
-// QueryContext runs a loaded query (or raw SQL) and returns rows.
+// QueryContext runs a loaded query (or, in non-strict mode, raw SQL) and returns rows.
 func (f *FileLoader) QueryContext(db *DB, ctx context.Context, query string, args ...any) (SQLRows, error) {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -391,7 +391,7 @@ func (f *FileLoader) QueryContext(db *DB, ctx context.Context, query string, arg
 	return db.QueryContext(ctx, q, args...)
 }
 
-// QueryRow runs a loaded query (or raw SQL) and returns a single row.
+// QueryRow runs a loaded query (or, in non-strict mode, raw SQL) and returns a single row.
 func (f *FileLoader) QueryRow(db *DB, query string, args ...any) SQLRow {
 	q, err := f.sqlFor(db, query)
 	if err != nil {
@@ -404,7 +404,7 @@ func (f *FileLoader) QueryRow(db *DB, query string, args ...any) SQLRow {
 	return db.QueryRow(q, args...)
 }
 
-// QueryRowContext runs a loaded query (or raw SQL) and returns a single row.
+// QueryRowContext runs a loaded query (or, in non-strict mode, raw SQL) and returns a single row.
 func (f *FileLoader) QueryRowContext(db *DB, ctx context.Context, query string, args ...any) SQLRow {
 	q, err := f.sqlFor(db, query)
 	if err != nil {

@@ -2,31 +2,46 @@ package datatypes
 
 import (
 	"database/sql/driver"
-	"errors"
-	"fmt"
-
 	"encoding/json"
+	"fmt"
 )
 
+// Any is a raw JSON value. NULL handling: a nil or empty Any is SQL NULL
+// (Value returns nil) and scanning NULL sets it to nil.
 type Any json.RawMessage
 
-// Scan scan value into Jsonb, implements sql.Scanner interface
-func (j *Any) Scan(value interface{}) error {
-	bytes, ok := value.([]byte)
-	if !ok {
-		return errors.New(fmt.Sprint("Failed to unmarshal JSONB value:", value))
+// Scan implements sql.Scanner. The source must be JSON text ([]byte or
+// string) or nil (NULL); the JSON is validated and copied, so the result
+// never aliases the driver's buffer. On error Any is reset to nil.
+func (j *Any) Scan(value any) error {
+	*j = nil
+	if value == nil {
+		return nil
 	}
-
-	result := json.RawMessage{}
-	err := json.Unmarshal(bytes, &result)
-	*j = Any(result)
-	return err
+	var data []byte
+	switch v := value.(type) {
+	case []byte:
+		data = v
+	case string:
+		data = []byte(v)
+	default:
+		return fmt.Errorf("datatypes: cannot scan %T into Any: expected JSON []byte/string or nil", value)
+	}
+	if !json.Valid(data) {
+		return fmt.Errorf("datatypes: cannot scan invalid JSON into Any: %q", data)
+	}
+	*j = append(Any(nil), data...)
+	return nil
 }
 
-// Value return json value, implement driver.Valuer interface
+// Value implements driver.Valuer, returning a copy of the JSON, or nil
+// (SQL NULL) when empty.
 func (j Any) Value() (driver.Value, error) {
 	if len(j) == 0 {
 		return nil, nil
 	}
-	return json.RawMessage(j).MarshalJSON()
+	if !json.Valid(j) {
+		return nil, fmt.Errorf("datatypes: Any holds invalid JSON: %q", []byte(j))
+	}
+	return append([]byte(nil), j...), nil
 }

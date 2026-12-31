@@ -403,7 +403,8 @@ func TestReloadOnlyChangedFileReparsed(t *testing.T) {
 	if len(cs.Updated) != 1 || cs.Updated[0] != "volatile" {
 		t.Fatalf("change set = %s", cs)
 	}
-	if got := loader.GetQuery("stable"); got != before {
+	// v0.1.0: GetQuery returns a copy; unchanged file keeps same hash/body.
+	if got := loader.GetQuery("stable"); got == nil || before == nil || got.Hash != before.Hash || got.Query != before.Query {
 		t.Error("unchanged file was reparsed instead of reused")
 	}
 }

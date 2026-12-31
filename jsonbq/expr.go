@@ -66,8 +66,17 @@ func (s Selector) NotEq(val any) Condition {
 	return s.Text().NotEq(val)
 }
 
+// Ne is an alias for NotEq; Ne(nil) is IS NOT NULL.
+func (s Selector) Ne(val any) Condition {
+	return s.Text().NotEq(val)
+}
+
 func (s Selector) In(vals ...any) Condition {
 	return s.Text().In(vals...)
+}
+
+func (s Selector) NotIn(vals ...any) Condition {
+	return s.Text().NotIn(vals...)
 }
 
 func (s Selector) Like(pattern string) Condition {
@@ -126,7 +135,8 @@ func PathJSON(parts ...string) Expr {
 	}
 }
 
-// Raw allows raw SQL expressions
+// Raw allows raw SQL expressions. It is the explicit escape hatch for
+// trusted application SQL; never build it from request input.
 func Raw(sql string) Expr {
 	return Expr{
 		build: func(q *Query, columnName string) {
@@ -135,9 +145,16 @@ func Raw(sql string) Expr {
 	}
 }
 
-// Col references a SQL column/expression directly (e.g. "p.data", "e.created_at").
+// Col references a SQL column directly (e.g. "p.data", "e.created_at").
+// The name must be a plain or qualified identifier; anything else fails
+// the build with ErrInvalidIdentifier. Use Raw for trusted expressions.
 func Col(name string) Expr {
-	return Raw(name)
+	return Expr{
+		build: func(q *Query, columnName string) {
+			q.writeValidated("column", name,
+				validQualifiedIdent(strings.TrimSpace(name), 3, true))
+		},
+	}
 }
 
 // RawColumn references the JSONB column directly
@@ -199,7 +216,11 @@ func NumericAt(parts ...string) Expr {
 
 // Comparison operators
 
+// Eq compares for equality; Eq(nil) is IS NULL, not "= NULL".
 func (e Expr) Eq(val any) Condition {
+	if val == nil {
+		return e.IsNull()
+	}
 	return comparison(e, "=", val)
 }
 
@@ -207,8 +228,17 @@ func (e Expr) EqExpr(other Expr) Condition {
 	return comparisonExpr(e, "=", other)
 }
 
+// NotEq compares for inequality; NotEq(nil) is IS NOT NULL.
 func (e Expr) NotEq(val any) Condition {
+	if val == nil {
+		return e.IsNotNull()
+	}
 	return comparison(e, "!=", val)
+}
+
+// Ne is an alias for NotEq.
+func (e Expr) Ne(val any) Condition {
+	return e.NotEq(val)
 }
 
 func (e Expr) NotEqExpr(other Expr) Condition {
@@ -255,10 +285,17 @@ func (e Expr) ILike(pattern string) Condition {
 	return comparison(e, "ILIKE", pattern)
 }
 
+// In matches any of vals. An empty list is the always-false predicate
+// FALSE (valid SQL matching no rows), never "IN ()".
 func (e Expr) In(vals ...any) Condition {
+	if len(vals) == 0 {
+		return Expr{build: func(q *Query, columnName string) {
+			q.sql.WriteString("FALSE")
+		}}
+	}
 	return Expr{
 		build: func(q *Query, columnName string) {
-			e.build(q, columnName)
+			buildExprOrNull(q, columnName, e)
 			q.sql.WriteString(" IN (")
 			for i, val := range vals {
 				if i > 0 {
@@ -271,10 +308,17 @@ func (e Expr) In(vals ...any) Condition {
 	}
 }
 
+// NotIn matches none of vals. An empty list is the always-true predicate
+// TRUE, never "NOT IN ()".
 func (e Expr) NotIn(vals ...any) Condition {
+	if len(vals) == 0 {
+		return Expr{build: func(q *Query, columnName string) {
+			q.sql.WriteString("TRUE")
+		}}
+	}
 	return Expr{
 		build: func(q *Query, columnName string) {
-			e.build(q, columnName)
+			buildExprOrNull(q, columnName, e)
 			q.sql.WriteString(" NOT IN (")
 			for i, val := range vals {
 				if i > 0 {
@@ -290,7 +334,7 @@ func (e Expr) NotIn(vals ...any) Condition {
 func (e Expr) IsNull() Condition {
 	return Expr{
 		build: func(q *Query, columnName string) {
-			e.build(q, columnName)
+			buildExprOrNull(q, columnName, e)
 			q.sql.WriteString(" IS NULL")
 		},
 	}
@@ -299,7 +343,7 @@ func (e Expr) IsNull() Condition {
 func (e Expr) IsNotNull() Condition {
 	return Expr{
 		build: func(q *Query, columnName string) {
-			e.build(q, columnName)
+			buildExprOrNull(q, columnName, e)
 			q.sql.WriteString(" IS NOT NULL")
 		},
 	}
@@ -310,18 +354,20 @@ func (e Expr) Regex(pattern string) Condition {
 	return comparison(e, "~", pattern)
 }
 
-// As assigns an alias to an expression.
+// As assigns an alias to an expression. The alias must be a plain or
+// double-quoted identifier.
 func (e Expr) As(alias string) Expr {
 	return Expr{
 		build: func(q *Query, columnName string) {
 			buildExprOrNull(q, columnName, e)
 			q.sql.WriteString(" AS ")
-			q.sql.WriteString(alias)
+			q.writeValidated("alias", alias, isIdentPart(strings.TrimSpace(alias)))
 		},
 	}
 }
 
-// Cast converts expression to the given SQL type.
+// Cast converts expression to the given SQL type, which must be a plain
+// type name such as "text", "numeric(12,2)", or "timestamp with time zone".
 func (e Expr) Cast(castType string) Expr {
 	return castExpr(e, castType)
 }
@@ -398,7 +444,7 @@ func (e Expr) PathJSON(parts ...string) Expr {
 func comparison(e Expr, op string, val any) Condition {
 	return Expr{
 		build: func(q *Query, columnName string) {
-			e.build(q, columnName)
+			buildExprOrNull(q, columnName, e)
 			q.sql.WriteString(" ")
 			q.sql.WriteString(op)
 			q.sql.WriteString(" ")
@@ -426,7 +472,7 @@ func castExpr(e Expr, castType string) Expr {
 			buildExprOrNull(q, columnName, e)
 			q.sql.WriteString(")")
 			q.sql.WriteString("::")
-			q.sql.WriteString(castType)
+			q.writeValidated("cast type", castType, validCastType(castType))
 		},
 	}
 }
@@ -511,10 +557,24 @@ func CaseWhen(cond Condition, thenExpr, elseExpr Expr) Expr {
 }
 
 // SQL renders an expression into SQL and args for advanced composition.
+// It returns empty SQL when the expression failed to build (invalid
+// identifier, unmarshalable value); use SQLE to see the error.
 func SQL(e Expr, columnName string) (string, []any) {
+	sql, args, err := SQLE(e, columnName)
+	if err != nil {
+		return "", nil
+	}
+	return sql, args
+}
+
+// SQLE is SQL with the build error returned.
+func SQLE(e Expr, columnName string) (string, []any, error) {
 	q := &Query{}
 	buildExprOrNull(q, columnName, e)
-	return strings.TrimSpace(q.String()), q.Args()
+	if q.err != nil {
+		return "", nil, q.err
+	}
+	return strings.TrimSpace(q.String()), q.Args(), nil
 }
 
 func buildExprOrNull(q *Query, columnName string, e Expr) {
@@ -535,32 +595,29 @@ func buildConditionOrFalse(q *Query, columnName string, cond Condition) {
 
 // JSONB-specific operators
 
-// Contains checks if JSONB contains the given object (@>)
+// Contains checks if JSONB contains the given object (@>). A value that
+// cannot be marshaled to JSON fails the build; it is never silently
+// replaced with {}.
 func Contains(obj any) Condition {
-	return Expr{
-		build: func(q *Query, columnName string) {
-			q.writeColumn(columnName)
-			q.sql.WriteString(" @> ")
-			jsonBytes, err := json.Marshal(obj)
-			if err != nil {
-				jsonBytes = []byte("{}")
-			}
-			q.sql.WriteString(q.addArg(string(jsonBytes)))
-			q.sql.WriteString("::jsonb")
-		},
-	}
+	return jsonbContains(obj, " @> ")
 }
 
-// ContainedBy checks if JSONB is contained by the given object (<@)
+// ContainedBy checks if JSONB is contained by the given object (<@).
+// Marshal failures fail the build, as in Contains.
 func ContainedBy(obj any) Condition {
+	return jsonbContains(obj, " <@ ")
+}
+
+func jsonbContains(obj any, op string) Condition {
 	return Expr{
 		build: func(q *Query, columnName string) {
-			q.writeColumn(columnName)
-			q.sql.WriteString(" <@ ")
 			jsonBytes, err := json.Marshal(obj)
 			if err != nil {
-				jsonBytes = []byte("{}")
+				q.fail(err)
+				return
 			}
+			q.writeColumn(columnName)
+			q.sql.WriteString(op)
 			q.sql.WriteString(q.addArg(string(jsonBytes)))
 			q.sql.WriteString("::jsonb")
 		},

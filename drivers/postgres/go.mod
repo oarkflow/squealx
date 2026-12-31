@@ -1,10 +1,10 @@
 module github.com/oarkflow/squealx/drivers/postgres
 
-go 1.26.0
+go 1.25
 
 require (
 	github.com/jackc/pgx/v5 v5.11.0
-	github.com/oarkflow/squealx v0.0.81
+	github.com/oarkflow/squealx v0.1.0
 )
 
 require (

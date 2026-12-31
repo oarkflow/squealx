@@ -500,6 +500,14 @@ func (o *nestedFieldScanner) Scan(src any) error {
 		}
 		dv.SetFloat(f64)
 		return nil
+	case reflect.Bool:
+		s := asString(src)
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return fmt.Errorf("converting driver.Value type %T (%q) to a bool: %v", src, s, err)
+		}
+		dv.SetBool(b)
+		return nil
 	case reflect.String:
 		switch v := src.(type) {
 		case string:
@@ -507,6 +515,10 @@ func (o *nestedFieldScanner) Scan(src any) error {
 			return nil
 		case []byte:
 			dv.SetString(string(v))
+			return nil
+		default:
+			// Numeric/bool/time sources format as text, never rune-convert.
+			dv.SetString(asString(src))
 			return nil
 		}
 	}
@@ -520,10 +532,8 @@ func (o *nestedFieldScanner) Scan(src any) error {
 		case string:
 			jsonData = []byte(s)
 		default:
-			// Try to convert to string and then bytes
-			if str := fmt.Sprintf("%v", src); str != "" {
-				jsonData = []byte(str)
-			}
+			// Non-text sources are not JSON text; %v formatting would
+			// silently invent a document. Fall through to the error.
 		}
 		if len(jsonData) > 0 {
 			// Special handling for time.Time
@@ -606,15 +616,15 @@ func assignFromStringLikeValue(dest reflect.Value, src any) error {
 }
 
 func assignFromStringValue(dest reflect.Value, s string) error {
-	s = strings.TrimSpace(s)
-	if s == "" || strings.EqualFold(s, "null") {
-		dest.Set(reflect.Zero(dest.Type()))
-		return nil
-	}
-	switch dest.Kind() {
-	case reflect.String:
+	// v0.1.0 strict scan: "" and "null" are data, not NULL. Only an actual
+	// nil source zeroes a destination. String destinations keep the exact
+	// value (no trimming).
+	if dest.Kind() == reflect.String {
 		dest.SetString(s)
 		return nil
+	}
+	s = strings.TrimSpace(s)
+	switch dest.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		i64, err := strconv.ParseInt(s, 10, dest.Type().Bits())
 		if err != nil {

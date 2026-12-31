@@ -13,6 +13,10 @@ type namedPreparerContext interface {
 }
 
 func prepareNamedContext(ctx context.Context, p namedPreparerContext, query string) (*NamedStmt, error) {
+	query, err := SanitizeQuery(query)
+	if err != nil {
+		return nil, err
+	}
 	bindType := BindType(p.DriverName())
 	q, args, err := compileNamedQueryCached(query, bindType)
 	if err != nil {
@@ -30,39 +34,33 @@ func prepareNamedContext(ctx context.Context, p namedPreparerContext, query stri
 }
 
 // ExecContext executes a named statement using the struct passed.
-// Any named placeholder parameters are replaced with fields from arg.
 func (n *NamedStmt) ExecContext(ctx context.Context, arg any) (sql.Result, error) {
-	args, err := bindAnyArgs(n.Params, arg, n.Stmt.Mapper)
+	args, err := n.bind(arg)
 	if err != nil {
-		return *new(sql.Result), err
+		return nil, err
 	}
 	return n.Stmt.ExecContext(ctx, args...)
 }
 
-// QueryContext executes a named statement using the struct argument, returning rows.
-// Any named placeholder parameters are replaced with fields from arg.
+// QueryContext executes a named statement using the struct argument.
 func (n *NamedStmt) QueryContext(ctx context.Context, arg any) (SQLRows, error) {
-	args, err := bindAnyArgs(n.Params, arg, n.Stmt.Mapper)
+	args, err := n.bind(arg)
 	if err != nil {
 		return nil, err
 	}
 	return n.Stmt.QueryContext(ctx, args...)
 }
 
-// QueryRowContext executes a named statement against the database.  Because sqlx cannot
-// create a *sql.Row with an error condition pre-set for binding errors, sqlx
-// returns a *sqlx.Row instead.
-// Any named placeholder parameters are replaced with fields from arg.
+// QueryRowContext executes a named statement against the database.
 func (n *NamedStmt) QueryRowContext(ctx context.Context, arg any) *Row {
-	args, err := bindAnyArgs(n.Params, arg, n.Stmt.Mapper)
+	args, err := n.bind(arg)
 	if err != nil {
 		return &Row{err: err}
 	}
 	return n.Stmt.QueryRowxContext(ctx, args...)
 }
 
-// MustExecContext execs a NamedStmt, panicing on error
-// Any named placeholder parameters are replaced with fields from arg.
+// MustExecContext execs a NamedStmt, panicing on error.
 func (n *NamedStmt) MustExecContext(ctx context.Context, arg any) sql.Result {
 	res, err := n.ExecContext(ctx, arg)
 	if err != nil {
@@ -71,22 +69,21 @@ func (n *NamedStmt) MustExecContext(ctx context.Context, arg any) sql.Result {
 	return res
 }
 
-// QueryxContext using this NamedStmt
-// Any named placeholder parameters are replaced with fields from arg.
+// QueryxContext using this NamedStmt.
 func (n *NamedStmt) QueryxContext(ctx context.Context, arg any) (*Rows, error) {
 	r, err := n.QueryContext(ctx, arg)
+	if err != nil {
+		return nil, err
+	}
 	return wrapRows(r, err, n.Stmt.Mapper, isUnsafe(n))
 }
 
-// QueryRowxContext this NamedStmt.  Because of limitations with QueryRow, this is
-// an alias for QueryRow.
-// Any named placeholder parameters are replaced with fields from arg.
+// QueryRowxContext this NamedStmt.
 func (n *NamedStmt) QueryRowxContext(ctx context.Context, arg any) *Row {
 	return n.QueryRowContext(ctx, arg)
 }
 
-// SelectContext using this NamedStmt
-// Any named placeholder parameters are replaced with fields from arg.
+// SelectContext using this NamedStmt.
 func (n *NamedStmt) SelectContext(ctx context.Context, dest any, arg any) error {
 	rows, err := n.QueryxContext(ctx, arg)
 	if err != nil {
@@ -95,44 +92,53 @@ func (n *NamedStmt) SelectContext(ctx context.Context, dest any, arg any) error 
 	return scanAllAndCloseContext(ctx, rows, dest, false)
 }
 
-// GetContext using this NamedStmt
-// Any named placeholder parameters are replaced with fields from arg.
+// GetContext using this NamedStmt.
 func (n *NamedStmt) GetContext(ctx context.Context, dest any, arg any) error {
 	r := n.QueryRowxContext(ctx, arg)
 	return r.scanAny(dest, false)
 }
 
-// NamedQueryContext binds a named query and then runs Query on the result using the
-// provided Ext (sqlx.Tx, sqlx.Db).  It works with both structs and with
-// map[string]any types.
+// NamedQueryContext binds a named query and then runs Query on the result
+// using the provided ExtContext. It behaves exactly like NamedQuery
+// (sanitize, IN expansion, hook contract for *DB/*Tx) with a context.
 func NamedQueryContext(ctx context.Context, e ExtContext, query string, arg any) (*Rows, error) {
-	if InReg.MatchString(query) {
-		return NamedInContext(ctx, e, query, arg)
+	switch v := e.(type) {
+	case *DB:
+		return v.NamedQueryContext(ctx, query, arg)
+	case *Tx:
+		return v.NamedQueryContext(ctx, query, arg)
 	}
-	q, args, err := bindNamedMapper(BindType(e.DriverName()), query, arg, mapperFor(e))
+	query, err := SanitizeQuery(query, arg)
+	if err != nil {
+		return nil, err
+	}
+	q, args, err := bindNamedQuery(BindType(e.DriverName()), query, arg, mapperFor(e))
 	if err != nil {
 		return nil, err
 	}
 	return e.QueryxContext(ctx, q, args...)
 }
 
-// NamedExecContext uses BindStruct to get a query executable by the driver and
-// then runs Exec on the result.  Returns an error from the binding
-// or the query execution itself.
+// NamedExecContext is NamedExec with a context.
 func NamedExecContext(ctx context.Context, e ExtContext, query string, arg any) (sql.Result, error) {
-	q, args, err := bindNamedMapper(BindType(e.DriverName()), query, arg, mapperFor(e))
+	switch v := e.(type) {
+	case *DB:
+		return v.NamedExecContext(ctx, query, arg)
+	case *Tx:
+		return v.NamedExecContext(ctx, query, arg)
+	}
+	query, err := SanitizeQuery(query, arg)
+	if err != nil {
+		return nil, err
+	}
+	q, args, err := bindNamedQuery(BindType(e.DriverName()), query, arg, mapperFor(e))
 	if err != nil {
 		return nil, err
 	}
 	return e.ExecContext(ctx, q, args...)
 }
 
-func NamedInContext(ctx context.Context, e ExtContext, query string, args any) (*Rows, error) {
-	query, args = prepareNamedInQuery(query, args)
-	q, p, err := bindNamedMapper(BindType(e.DriverName()), query, args, mapperFor(e))
-	if err != nil {
-		return nil, err
-	}
-
-	return e.QueryxContext(ctx, q, p...)
+// NamedInContext expands slice values in the named argument, with a context.
+func NamedInContext(ctx context.Context, e ExtContext, query string, arg any) (*Rows, error) {
+	return NamedQueryContext(ctx, e, query, arg)
 }

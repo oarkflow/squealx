@@ -2,16 +2,19 @@ package squealx
 
 import (
 	"fmt"
-	"log"
+	"reflect"
 	"regexp"
 	"strings"
+	"sync/atomic"
 )
 
 // Each pattern is wrapped in its own capturing group.
 var combinedPatterns = []string{
 	`(\b(?:or|and)\b\s+\d+\s*=\s*\d+)`, // boolean_tautology
 	`(union\b\s+select)`,               // union_select
-	`((?:--|#))`,                       // sql_comment
+	// sql_comment: -- or a MySQL # comment. The PostgreSQL JSON operators
+	// #>, #>> and #- are not comments and must not match.
+	`((?:--|#(?:[^>\-=]|$)))`,
 	`(;.*\b(?:select|update|insert|delete|drop|create|alter|truncate)\b)`, // piggyback_query
 	`(\b(?:or|and)\b\s+1\s*=\s*1)`,                                        // always_true
 	`(\b(?:drop|alter|create|truncate)\b)`,                                // sql_command
@@ -67,20 +70,34 @@ var errorMessages = map[string]string{
 // combinedInjectionRegex is built by joining all patterns using alternation.
 var combinedInjectionRegex = regexp.MustCompile("(?i)" + strings.Join(combinedPatterns, "|"))
 
-// EnableSafeQuery turns on regex-based query checks in SanitizeQuery.
-// It is disabled by default because parameter binding and database permissions
-// are the primary safeguards, and regex checks can reject valid DDL/admin SQL.
+// safeQueryEnabled is the race-safe switch behind SetSafeQueryEnabled.
+var safeQueryEnabled atomic.Bool
+
+// EnableSafeQuery is the legacy switch for SafeQuery checks.
+//
+// Deprecated: assign through SetSafeQueryEnabled instead. Direct assignment
+// to this variable is not race-safe while queries are running; it is still
+// honoured (read on each check) so existing programs that set it once at
+// startup keep working.
 var EnableSafeQuery bool
 
-// detectInjectionCombinedWithGroups checks the input against the combined regex.
-// It returns a slice of strings representing error messages for each pattern that was matched.
+// SetSafeQueryEnabled turns the SafeQuery tripwire on or off. It is safe to
+// call concurrently with query execution.
+func SetSafeQueryEnabled(enabled bool) {
+	safeQueryEnabled.Store(enabled)
+}
+
+// SafeQueryEnabled reports whether SafeQuery checks are active, via either
+// SetSafeQueryEnabled or the legacy EnableSafeQuery variable.
+func SafeQueryEnabled() bool {
+	return safeQueryEnabled.Load() || EnableSafeQuery
+}
+
 func detectInjectionCombinedWithGroups(input string) []string {
 	var detectedErrors []string
-	s := strings.TrimSpace(input)
-	s = strings.ToLower(s)
+	s := strings.ToLower(strings.TrimSpace(input))
 	match := combinedInjectionRegex.FindStringSubmatch(s)
 	if match != nil {
-		// match[0] is the full match; subsequent elements correspond to our capturing groups.
 		for i, group := range match[1:] {
 			if group != "" {
 				patternName := patternNames[i]
@@ -95,120 +112,202 @@ func detectInjectionCombinedWithGroups(input string) []string {
 	return detectedErrors
 }
 
-// SafeQuery checks both the query string and its parameters for suspicious patterns.
-// It uses the combined regex with groups to determine which patterns matched and returns the respective error messages.
+// SafeQuery is an opt-in, regex-based tripwire over the query text and the
+// string values reachable from its arguments (including strings nested in
+// maps, structs, slices, arrays and pointers, as named-query arguments are).
+//
+// It is disabled by default and is NOT a security boundary: bound parameters
+// and least-privilege database credentials are the actual safeguards. The
+// patterns have both false positives (valid DDL, hex literals, comments in
+// data) and false negatives (anything the regexes do not describe). Enable
+// it with SetSafeQueryEnabled(true) only as defence-in-depth logging/alerting
+// that happens to reject, never as proof a query is safe.
+//
+// Argument values are never logged or included in the returned error.
 func SafeQuery(query string, args ...any) error {
-	if !EnableSafeQuery {
+	if !SafeQueryEnabled() {
 		return nil
 	}
-	// Pass a copy to the slow path: it logs its arguments, which would
-	// otherwise force every caller's variadic slice onto the heap even when
-	// checks are disabled.
+	// Pass a copy to the slow path so the disabled fast path above does not
+	// force every caller's variadic slice onto the heap.
 	return safeQuerySlow(query, append([]any(nil), args...))
 }
 
 func safeQuerySlow(query string, args []any) error {
-	if !EnableSafeQuery {
+	if !SafeQueryEnabled() {
 		return nil
 	}
-	query = string(RemoveSQLComments([]byte(query)))
-	// Check the query string itself.
-	if errors := detectInjectionCombinedWithGroups(query); len(errors) > 0 {
-		log.Printf("Warning: Query string appears suspicious: %v, %s, %+v", errors, query, args)
+	stripped := string(RemoveSQLComments([]byte(query)))
+	if errors := detectInjectionCombinedWithGroups(stripped); len(errors) > 0 {
 		return fmt.Errorf("unsafe query string detected: %s", strings.Join(errors, " "))
 	}
-
-	// Check each argument that is a string.
+	checker := &safeArgChecker{seen: make(map[visitKey]struct{})}
 	for i, arg := range args {
-		if strArg, ok := arg.(string); ok {
-			if errors := detectInjectionCombinedWithGroups(strArg); len(errors) > 0 {
-				log.Printf("Warning: Parameter %d appears suspicious: %v, %s, %+v", i, errors, query, args)
-				return fmt.Errorf("unsafe query parameter detected: %s", strings.Join(errors, " "))
+		if err := checker.check(reflect.ValueOf(arg), 0); err != nil {
+			return fmt.Errorf("unsafe query parameter %d detected: %w", i, err)
+		}
+	}
+	return nil
+}
+
+type visitKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+// safeArgChecker walks argument values looking for suspicious strings. It
+// is cycle-safe and bounded so a hostile or accidental huge structure cannot
+// make the check itself a denial of service.
+type safeArgChecker struct {
+	seen  map[visitKey]struct{}
+	nodes int
+}
+
+const (
+	safeArgMaxDepth = 32
+	safeArgMaxNodes = 10000
+)
+
+func (c *safeArgChecker) check(v reflect.Value, depth int) error {
+	if !v.IsValid() || depth > safeArgMaxDepth {
+		return nil
+	}
+	c.nodes++
+	if c.nodes > safeArgMaxNodes {
+		return nil
+	}
+	switch v.Kind() {
+	case reflect.String:
+		if errors := detectInjectionCombinedWithGroups(v.String()); len(errors) > 0 {
+			return fmt.Errorf("%s", strings.Join(errors, " "))
+		}
+	case reflect.Interface, reflect.Pointer:
+		if v.IsNil() {
+			return nil
+		}
+		if v.Kind() == reflect.Pointer {
+			key := visitKey{v.Type(), v.Pointer()}
+			if _, ok := c.seen[key]; ok {
+				return nil
+			}
+			c.seen[key] = struct{}{}
+		}
+		return c.check(v.Elem(), depth+1)
+	case reflect.Map:
+		if v.IsNil() {
+			return nil
+		}
+		key := visitKey{v.Type(), v.Pointer()}
+		if _, ok := c.seen[key]; ok {
+			return nil
+		}
+		c.seen[key] = struct{}{}
+		iter := v.MapRange()
+		for iter.Next() {
+			if err := c.check(iter.Key(), depth+1); err != nil {
+				return err
+			}
+			if err := c.check(iter.Value(), depth+1); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice {
+			if v.IsNil() {
+				return nil
+			}
+			if v.Type().Elem().Kind() == reflect.Uint8 {
+				if errors := detectInjectionCombinedWithGroups(string(v.Bytes())); len(errors) > 0 {
+					return fmt.Errorf("%s", strings.Join(errors, " "))
+				}
+				return nil
+			}
+			if v.Len() > 0 {
+				key := visitKey{v.Type(), v.Pointer()}
+				if _, ok := c.seen[key]; ok {
+					return nil
+				}
+				c.seen[key] = struct{}{}
+			}
+		}
+		for i := 0; i < v.Len(); i++ {
+			if err := c.check(v.Index(i), depth+1); err != nil {
+				return err
+			}
+		}
+	case reflect.Struct:
+		t := v.Type()
+		for i := 0; i < v.NumField(); i++ {
+			if t.Field(i).PkgPath != "" {
+				continue // unexported: cannot Interface, and not caller data
+			}
+			if err := c.check(v.Field(i), depth+1); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// RemoveSQLComments removes SQL comments from the input byte slice.
-// It supports line comments starting with "--" or "#" and block comments delimited by "/* ... */".
-// String literals (delimited by a single quote) are preserved intact so that comment-like text inside quotes is not removed.
-// This function works in-place, avoiding extra allocations.
+// RemoveSQLComments removes SQL comments from the input byte slice, in place,
+// returning the shortened slice. It handles -- and MySQL # line comments and
+// /* ... */ block comments (which nest). The PostgreSQL JSON operators #>,
+// #>> and #- are not comments and are preserved, so text after them is still
+// checked by SafeQuery. String literals, quoted identifiers and dollar-quoted
+// bodies are preserved intact so comment-like text inside them is not removed.
 func RemoveSQLComments(src []byte) []byte {
-	// state 0: normal, 1: inside string literal, 2: inside line comment, 3: inside block comment
-	const (
-		normal = iota
-		inString
-		inLineComment
-		inBlockComment
-	)
-	state := normal
-	w, i := 0, 0
-
-	for i < len(src) {
-		switch state {
-		case normal:
-			// Check for start of a string literal.
-			if src[i] == '\'' {
-				src[w] = src[i]
-				w++
-				i++
-				state = inString
-			} else if i+1 < len(src) && src[i] == '-' && src[i+1] == '-' {
-				// Start of a -- line comment.
-				i += 2
-				state = inLineComment
-			} else if src[i] == '#' {
-				// Start of a # line comment.
-				i++
-				state = inLineComment
-			} else if i+1 < len(src) && src[i] == '/' && src[i+1] == '*' {
-				// Start of a block comment.
-				i += 2
-				state = inBlockComment
-			} else {
-				// Regular character; copy to write index.
-				src[w] = src[i]
-				w++
-				i++
+	s := string(src)
+	w := 0
+	for i := 0; i < len(s); {
+		// Preserve literals/identifiers/dollar-quoted bodies verbatim.
+		switch s[i] {
+		case '\'', '"', '`':
+			end := skipQuoted(s, i, s[i])
+			w += copy(src[w:], s[i:end])
+			i = end
+			continue
+		case '[':
+			if isBracketIdentifierStart(s, i) {
+				end := skipBracketIdentifier(s, i)
+				w += copy(src[w:], s[i:end])
+				i = end
+				continue
 			}
-		case inString:
-			// Inside a string literal.
-			// Copy current character. Handle escape sequences.
-			if src[i] == '\\' && i+1 < len(src) {
-				src[w] = src[i]
-				src[w+1] = src[i+1]
-				w += 2
-				i += 2
-			} else {
-				src[w] = src[i]
-				w++
-				// End of string literal.
-				if src[i] == '\'' {
-					state = normal
+		case '$':
+			if end, ok := skipDollarQuote(s, i); ok {
+				w += copy(src[w:], s[i:end])
+				i = end
+				continue
+			}
+		case '-':
+			if i+1 < len(s) && s[i+1] == '-' {
+				i = skipLineComment(s, i+2)
+				if i > 0 && s[i-1] == '\n' {
+					src[w] = '\n'
+					w++
 				}
-				i++
+				continue
 			}
-		case inLineComment:
-			// Skip until the end of the line.
-			if src[i] == '\n' {
-				// Optionally, keep the newline.
-				src[w] = src[i]
+		case '#':
+			if isHashComment(s, i) {
+				i = skipLineComment(s, i+1)
+				if i > 0 && s[i-1] == '\n' {
+					src[w] = '\n'
+					w++
+				}
+				continue
+			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '*' {
+				i = skipBlockComment(s, i+2)
+				src[w] = ' '
 				w++
-				i++
-				state = normal
-			} else {
-				i++
-			}
-		case inBlockComment:
-			// Skip until the closing "*/" is found.
-			if i+1 < len(src) && src[i] == '*' && src[i+1] == '/' {
-				i += 2
-				state = normal
-			} else {
-				i++
+				continue
 			}
 		}
+		src[w] = s[i]
+		w++
+		i++
 	}
 	return src[:w]
 }

@@ -148,7 +148,7 @@ func (db *DB) MigrateEncryptedModeContext(ctx context.Context, table string) err
 		`ALTER TABLE %s
 		 ADD COLUMN IF NOT EXISTS %s BYTEA,
 		 ADD COLUMN IF NOT EXISTS %s TEXT`,
-		quoteIdentifier(table), quoteIdentifier(db.encrypted.EncryptedColumn), quoteIdentifier(db.encrypted.HMACColumn),
+		quoteQualifiedIdentifier(table), quoteIdentifier(db.encrypted.EncryptedColumn), quoteIdentifier(db.encrypted.HMACColumn),
 	)
 	if _, err := db.ExecContext(ctx, alterSQL); err != nil {
 		return err
@@ -160,10 +160,10 @@ func (db *DB) MigrateEncryptedModeContext(ctx context.Context, table string) err
 		     %s = encode(hmac((%s)::text, $2, 'sha256'), 'hex')
 		 WHERE %s IS NOT NULL
 		   AND (%s IS NULL OR %s IS NULL)`,
-		quoteIdentifier(table),
-		quoteIdentifier(db.encrypted.EncryptedColumn), quoteIdentifier(db.columnName),
-		quoteIdentifier(db.encrypted.HMACColumn), quoteIdentifier(db.columnName),
-		quoteIdentifier(db.columnName),
+		quoteQualifiedIdentifier(table),
+		quoteIdentifier(db.encrypted.EncryptedColumn), quoteQualifiedIdentifier(db.columnName),
+		quoteIdentifier(db.encrypted.HMACColumn), quoteQualifiedIdentifier(db.columnName),
+		quoteQualifiedIdentifier(db.columnName),
 		quoteIdentifier(db.encrypted.EncryptedColumn), quoteIdentifier(db.encrypted.HMACColumn),
 	)
 	if _, err := db.ExecContext(ctx, backfillSQL, db.encrypted.EncryptionKey, db.encrypted.HMACKey); err != nil {
@@ -173,7 +173,7 @@ func (db *DB) MigrateEncryptedModeContext(ctx context.Context, table string) err
 	hmacIndexSQL := fmt.Sprintf(
 		`CREATE INDEX IF NOT EXISTS %s ON %s ((%s))`,
 		quoteIdentifier("idx_"+sanitizeIndexPart(table)+"_"+sanitizeIndexPart(db.encrypted.HMACColumn)),
-		quoteIdentifier(table), quoteIdentifier(db.encrypted.HMACColumn),
+		quoteQualifiedIdentifier(table), quoteIdentifier(db.encrypted.HMACColumn),
 	)
 	if _, err := db.ExecContext(ctx, hmacIndexSQL); err != nil {
 		return err
@@ -211,8 +211,8 @@ func (db *DB) CheckEncryptedHealthContext(ctx context.Context, table string) (*E
 		quoteIdentifier(db.encrypted.HMACColumn), quoteIdentifier(db.encrypted.HMACColumn),
 		quoteIdentifier(db.encrypted.EncryptedColumn),
 		quoteIdentifier(db.encrypted.HMACColumn),
-		quoteIdentifier(db.encrypted.HMACColumn), quoteIdentifier(db.columnName),
-		quoteIdentifier(table),
+		quoteIdentifier(db.encrypted.HMACColumn), quoteQualifiedIdentifier(db.columnName),
+		quoteQualifiedIdentifier(table),
 	)
 
 	var health EncryptionHealth
@@ -247,14 +247,14 @@ func (db *DB) RepairEncryptedDataContext(ctx context.Context, table string) erro
 			OR %s = ''
 			OR %s <> encode(hmac((%s)::text, $2, 'sha256'), 'hex')
 		   )`,
-		quoteIdentifier(table),
-		quoteIdentifier(db.encrypted.EncryptedColumn), quoteIdentifier(db.columnName),
-		quoteIdentifier(db.encrypted.HMACColumn), quoteIdentifier(db.columnName),
-		quoteIdentifier(db.columnName),
+		quoteQualifiedIdentifier(table),
+		quoteIdentifier(db.encrypted.EncryptedColumn), quoteQualifiedIdentifier(db.columnName),
+		quoteIdentifier(db.encrypted.HMACColumn), quoteQualifiedIdentifier(db.columnName),
+		quoteQualifiedIdentifier(db.columnName),
 		quoteIdentifier(db.encrypted.EncryptedColumn),
 		quoteIdentifier(db.encrypted.HMACColumn),
 		quoteIdentifier(db.encrypted.HMACColumn),
-		quoteIdentifier(db.encrypted.HMACColumn), quoteIdentifier(db.columnName),
+		quoteIdentifier(db.encrypted.HMACColumn), quoteQualifiedIdentifier(db.columnName),
 	)
 
 	_, err := db.ExecContext(ctx, repairSQL, db.encrypted.EncryptionKey, db.encrypted.HMACKey)
@@ -285,10 +285,10 @@ func (db *DB) RotateEncryptedModeKeysContext(ctx context.Context, table, newEncr
 		 SET %s = pgp_sym_encrypt((%s)::text, $1),
 		     %s = encode(hmac((%s)::text, $2, 'sha256'), 'hex')
 		 WHERE %s IS NOT NULL`,
-		quoteIdentifier(table),
-		quoteIdentifier(db.encrypted.EncryptedColumn), quoteIdentifier(db.columnName),
-		quoteIdentifier(db.encrypted.HMACColumn), quoteIdentifier(db.columnName),
-		quoteIdentifier(db.columnName),
+		quoteQualifiedIdentifier(table),
+		quoteIdentifier(db.encrypted.EncryptedColumn), quoteQualifiedIdentifier(db.columnName),
+		quoteIdentifier(db.encrypted.HMACColumn), quoteQualifiedIdentifier(db.columnName),
+		quoteQualifiedIdentifier(db.columnName),
 	)
 	if _, err := db.ExecContext(ctx, rotateSQL, newEncryptionKey, newHMACKey); err != nil {
 		return err
@@ -412,8 +412,8 @@ func ensureEncryptedIntegrityBeforeWrite(ctx context.Context, exec encryptedInte
 		quoteIdentifier(cfg.HMACColumn), quoteIdentifier(cfg.HMACColumn),
 		quoteIdentifier(cfg.EncryptedColumn),
 		quoteIdentifier(cfg.HMACColumn),
-		quoteIdentifier(cfg.HMACColumn), quoteIdentifier(columnName),
-		quoteIdentifier(table),
+		quoteIdentifier(cfg.HMACColumn), quoteQualifiedIdentifier(columnName),
+		quoteQualifiedIdentifier(table),
 	)
 
 	var health EncryptionHealth
@@ -442,14 +442,14 @@ func ensureEncryptedIntegrityBeforeWrite(ctx context.Context, exec encryptedInte
 				OR %s = ''
 				OR %s <> encode(hmac((%s)::text, $2, 'sha256'), 'hex')
 			   )`,
-			quoteIdentifier(table),
-			quoteIdentifier(cfg.EncryptedColumn), quoteIdentifier(columnName),
-			quoteIdentifier(cfg.HMACColumn), quoteIdentifier(columnName),
-			quoteIdentifier(columnName),
+			quoteQualifiedIdentifier(table),
+			quoteIdentifier(cfg.EncryptedColumn), quoteQualifiedIdentifier(columnName),
+			quoteIdentifier(cfg.HMACColumn), quoteQualifiedIdentifier(columnName),
+			quoteQualifiedIdentifier(columnName),
 			quoteIdentifier(cfg.EncryptedColumn),
 			quoteIdentifier(cfg.HMACColumn),
 			quoteIdentifier(cfg.HMACColumn),
-			quoteIdentifier(cfg.HMACColumn), quoteIdentifier(columnName),
+			quoteIdentifier(cfg.HMACColumn), quoteQualifiedIdentifier(columnName),
 		)
 		if _, err := exec.ExecContext(ctx, repairSQL, cfg.EncryptionKey, cfg.HMACKey); err != nil {
 			return err

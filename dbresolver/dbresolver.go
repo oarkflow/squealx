@@ -6,20 +6,53 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oarkflow/squealx"
 )
 
-// errors.
+// Sentinel errors returned by the resolver. Match them with errors.Is.
 var (
-	errNoPrimaryDB            = errors.New("dbresolver: no primary database")
-	errInvalidReadWritePolicy = errors.New("dbresolver: invalid read/write policy")
-	errNoDBToRead             = errors.New("dbresolver: no database to read")
+	// ErrNoPrimaryDB is returned by New when no master (and no default to
+	// promote) is configured.
+	ErrNoPrimaryDB = errors.New("dbresolver: no primary database")
+	// ErrInvalidReadWritePolicy is returned by New for an unknown policy.
+	ErrInvalidReadWritePolicy = errors.New("dbresolver: invalid read/write policy")
+	// ErrNoDBToRead is returned when no candidate database exists for a read.
+	ErrNoDBToRead = errors.New("dbresolver: no database to read")
+	// ErrNoHealthyDB is returned when candidates exist but every one is
+	// evicted or circuit-broken and no default fallback is available. It
+	// wraps ErrNoDBToRead for read selection.
+	ErrNoHealthyDB = errors.New("dbresolver: no healthy database")
+	// ErrReadOnly is returned for writes under the ReadOnly policy.
+	ErrReadOnly = errors.New("dbresolver: resolver is read-only")
+	// ErrDuplicateDB is returned when a different database is registered
+	// under an ID that is already taken.
+	ErrDuplicateDB = errors.New("dbresolver: duplicate database id")
+	// ErrEmptyDBID is returned when registering a database with no ID.
+	ErrEmptyDBID = errors.New("dbresolver: database id is empty")
+	// ErrNilDB is returned when registering a nil database.
+	ErrNilDB = errors.New("dbresolver: database is nil")
+	// ErrDBNotFound is returned by Use for an unregistered ID.
+	ErrDBNotFound = errors.New("dbresolver: database not found")
+	// ErrNoDefaultDB is returned by UseDefault when no default is set.
+	ErrNoDefaultDB = errors.New("dbresolver: no default database set")
+	// ErrResolverClosed is returned by registration after Close.
+	ErrResolverClosed = errors.New("dbresolver: resolver is closed")
 )
 
-// ReadWritePolicy is the read/write policy for the primary databases.
+// Unexported aliases kept for in-package callers/tests.
+var (
+	errNoPrimaryDB            = ErrNoPrimaryDB
+	errInvalidReadWritePolicy = ErrInvalidReadWritePolicy
+	errNoDBToRead             = ErrNoDBToRead
+)
+
+// ReadWritePolicy is the read/write policy for the primary databases. See
+// WithReadWritePolicy for the semantics of each value.
 type ReadWritePolicy string
 
 // ReadWritePolicies.
@@ -58,6 +91,14 @@ type DBResolver interface {
 	RegisterMaster(db *squealx.DB, useAsDefault bool)
 	RegisterReplica(db *squealx.DB)
 	RegisterRead(db *squealx.DB)
+	// Error-returning registration variants. The Register* methods above
+	// keep their historical signatures and silently ignore the same
+	// errors; prefer these so duplicate/empty IDs are not lost.
+	RegisterDB(db *squealx.DB, useAsDefault bool) error
+	RegisterMasterDB(db *squealx.DB, useAsDefault bool) error
+	RegisterReplicaDB(db *squealx.DB) error
+	RegisterReadDB(db *squealx.DB) error
+	HealthStatus() []DBHealthStatus
 	GetDB(ctx context.Context, dbs []string) *squealx.DB
 	ResolveDB(ctx context.Context, dbs []string) (*squealx.DB, error)
 	Conn(ctx context.Context) (squealx.SQLConn, error)
@@ -129,10 +170,19 @@ type dbResolver struct {
 	replicas     []string
 	readDBs      []string
 	dbs          map[string]*squealx.DB
+	states       map[string]*dbState
 	defaultDB    string
 	policy       ReadWritePolicy
 	loadBalancer LoadBalancer
 	queryLoader  *squealx.FileLoader
+	health       HealthConfig
+	multiMaster  bool
+	stickyWindow time.Duration
+	lastWrite    atomic.Int64
+	closed       atomic.Bool
+	closeOnce    sync.Once
+	stopHealth   chan struct{}
+	healthWG     sync.WaitGroup
 	mu           sync.RWMutex
 }
 
@@ -160,82 +210,89 @@ func (r *dbResolver) snapshotDBs() []*squealx.DB {
 }
 
 // New creates a new DBResolver and returns it.
-// If no primary DBResolver is given, it returns an error.
-// If you do not give WriteOnly option, it will use the primary DBResolver as the read DBResolver.
-// if you do not give LoadBalancer option, it will use the RandomLoadBalancer.
+//
+// A master is required (a lone default database is promoted to master).
+// Nil databases, empty IDs, and two different databases sharing one ID are
+// rejected. Reads are load-balanced across healthy replicas, failing over
+// to another healthy replica and only then to the primary; writes go to the
+// single first master unless WithMultiMaster(true) opts in to multi-primary
+// writes. The default database is a fallback for when no candidate is
+// healthy, never a pin. See WithReadWritePolicy, WithHealthConfig, and
+// WithStickyReadWindow for the remaining semantics.
 func New(opts ...OptionFunc) (DBResolver, error) {
-	dbs := make(map[string]*squealx.DB)
-	var masterDBs, replicaDBs, readDBs []string
-	options, err := compileOptions(opts...)
-	if err != nil {
-		return nil, err
+	options := &Options{}
+	for _, opt := range opts {
+		opt(options)
+	}
+	if options.loadBalancer == nil {
+		options.loadBalancer = NewRandomLoadBalancer()
 	}
 	if len(options.masterDBs) == 0 && options.defaultDB != nil {
 		options.masterDBs = append(options.masterDBs, options.defaultDB)
 	}
 	if len(options.masterDBs) == 0 {
-		return nil, errNoPrimaryDB
+		return nil, ErrNoPrimaryDB
 	}
 	if options.readWritePolicy == "" {
 		options.readWritePolicy = ReadWrite
 	}
 	if _, ok := validReadWritePolicies[options.readWritePolicy]; !ok {
-		return nil, errInvalidReadWritePolicy
+		return nil, ErrInvalidReadWritePolicy
 	}
 
-	var readReplicas []*squealx.DB
-	readReplicas = append(readReplicas, options.replicaDBs...)
-	if options.readWritePolicy == ReadWrite {
-		readReplicas = append(readReplicas, options.masterDBs...)
-	}
-	for _, db := range options.masterDBs {
-		masterDBs = append(masterDBs, db.ID)
-		if _, exists := dbs[db.ID]; !exists {
-			dbs[db.ID] = db
-		}
-	}
-	for _, db := range options.replicaDBs {
-		replicaDBs = append(replicaDBs, db.ID)
-		if _, exists := dbs[db.ID]; !exists {
-			dbs[db.ID] = db
-		}
-	}
-	for _, db := range readReplicas {
-		readDBs = append(readDBs, db.ID)
-		if _, exists := dbs[db.ID]; !exists {
-			dbs[db.ID] = db
-		}
-	}
-	defaultDB := ""
-	if options.defaultDB != nil {
-		if _, exists := dbs[options.defaultDB.ID]; !exists {
-			dbs[options.defaultDB.ID] = options.defaultDB
-		}
-		defaultDB = options.defaultDB.ID
-	}
-	return &dbResolver{
-		masters:      masterDBs,
-		replicas:     replicaDBs,
-		readDBs:      readDBs,
+	r := &dbResolver{
+		dbs:          make(map[string]*squealx.DB),
+		states:       make(map[string]*dbState),
 		loadBalancer: options.loadBalancer,
 		queryLoader:  options.fileLoader,
-		defaultDB:    defaultDB,
-		dbs:          dbs,
 		policy:       options.readWritePolicy,
-	}, nil
-}
-
-func compileOptions(opts ...OptionFunc) (*Options, error) {
-	options := &Options{}
-	for _, opt := range opts {
-		opt(options)
+		health:       options.health.normalized(),
+		multiMaster:  options.multiMaster,
+		stickyWindow: options.stickyWindow,
 	}
-
-	if options.loadBalancer == nil {
-		options.loadBalancer = NewRandomLoadBalancer()
+	register := func(db *squealx.DB) error {
+		if db == nil {
+			return ErrNilDB
+		}
+		if db.ID == "" {
+			return ErrEmptyDBID
+		}
+		if existing, ok := r.dbs[db.ID]; ok {
+			if existing != db {
+				return fmt.Errorf("%w: %q", ErrDuplicateDB, db.ID)
+			}
+			return nil
+		}
+		r.dbs[db.ID] = db
+		r.stateLocked(db.ID)
+		return nil
 	}
-
-	return options, nil
+	for _, db := range options.masterDBs {
+		if err := register(db); err != nil {
+			return nil, err
+		}
+		r.masters = appendUnique(r.masters, db.ID)
+	}
+	for _, db := range options.replicaDBs {
+		if err := register(db); err != nil {
+			return nil, err
+		}
+		r.replicas = appendUnique(r.replicas, db.ID)
+		r.readDBs = appendUnique(r.readDBs, db.ID)
+	}
+	if r.policy != WriteOnly {
+		for _, id := range r.masters {
+			r.readDBs = appendUnique(r.readDBs, id)
+		}
+	}
+	if options.defaultDB != nil {
+		if err := register(options.defaultDB); err != nil {
+			return nil, err
+		}
+		r.defaultDB = options.defaultDB.ID
+	}
+	r.startHealthChecker()
+	return r, nil
 }
 
 func MustNew(opts ...OptionFunc) DBResolver {
@@ -246,15 +303,37 @@ func MustNew(opts ...OptionFunc) DBResolver {
 	return db
 }
 
-func (r *dbResolver) MasterDBs() (dbs []*squealx.DB) {
+func (r *dbResolver) dbsFor(ids []string) []*squealx.DB {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, db := range r.masters {
-		if val, exists := r.dbs[db]; exists {
-			dbs = append(dbs, val)
+	var dbs []*squealx.DB
+	for _, id := range ids {
+		if db, ok := r.dbs[id]; ok {
+			dbs = append(dbs, db)
 		}
 	}
-	return
+	return dbs
+}
+
+func (r *dbResolver) MasterDBs() []*squealx.DB {
+	r.mu.RLock()
+	ids := append([]string(nil), r.masters...)
+	r.mu.RUnlock()
+	return r.dbsFor(ids)
+}
+
+func (r *dbResolver) ReplicaDBs() []*squealx.DB {
+	r.mu.RLock()
+	ids := append([]string(nil), r.replicas...)
+	r.mu.RUnlock()
+	return r.dbsFor(ids)
+}
+
+func (r *dbResolver) ReadDBs() []*squealx.DB {
+	r.mu.RLock()
+	ids := append([]string(nil), r.readDBs...)
+	r.mu.RUnlock()
+	return r.dbsFor(ids)
 }
 
 func (r *dbResolver) WithHooks(hooks ...any) {
@@ -281,33 +360,10 @@ func (r *dbResolver) UseOnError(onError ...squealx.ErrorHook) {
 	}
 }
 
-func (r *dbResolver) resolveWrite(ctx context.Context) (*squealx.DB, error) {
+func (r *dbResolver) LoadBalancer() LoadBalancer {
 	r.mu.RLock()
-	candidates := append([]string(nil), r.masters...)
-	r.mu.RUnlock()
-	return r.ResolveDB(ctx, candidates)
-}
-
-func (r *dbResolver) resolveRead(ctx context.Context) (*squealx.DB, error) {
-	r.mu.RLock()
-	candidates := append([]string(nil), r.readDBs...)
-	r.mu.RUnlock()
-	return r.ResolveDB(ctx, candidates)
-}
-
-func readWithFailover[T any](r *dbResolver, ctx context.Context, operation func(*squealx.DB) (T, error)) (T, error) {
-	var zero T
-	db, err := r.resolveRead(ctx)
-	if err != nil {
-		return zero, err
-	}
-	value, err := operation(db)
-	if isDBConnectionError(err) {
-		if primary, resolveErr := r.resolveWrite(ctx); resolveErr == nil && primary != db {
-			return operation(primary)
-		}
-	}
-	return value, err
+	defer r.mu.RUnlock()
+	return r.loadBalancer
 }
 
 func (r *dbResolver) roleIDs() (masters, reads []string) {
@@ -318,58 +374,325 @@ func (r *dbResolver) roleIDs() (masters, reads []string) {
 	return masters, reads
 }
 
-func (r *dbResolver) GetDB(ctx context.Context, dbs []string) *squealx.DB {
-	db, _ := r.ResolveDB(ctx, dbs)
-	return db
+func (r *dbResolver) firstMaster() *squealx.DB {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.masters) == 0 {
+		return nil
+	}
+	return r.dbs[r.masters[0]]
 }
 
-// ResolveDB selects a valid database without panicking. The default database
-// is honored only when it belongs to the candidate set, preventing a default
-// read replica from accidentally receiving writes.
-func (r *dbResolver) ResolveDB(ctx context.Context, candidates []string) (*squealx.DB, error) {
+// orderedCandidates returns the failover sequence for a candidate ID set:
+// healthy candidates first (load-balancer choice first, the rest in
+// registration order), evicted/circuit-broken candidates excluded. When no
+// candidate is healthy, the default database is the sole fallback if it
+// belongs to the set; otherwise ErrNoHealthyDB (wrapping ErrNoDBToRead) is
+// returned. An empty/unknown candidate set yields ErrNoDBToRead.
+func (r *dbResolver) orderedCandidates(ctx context.Context, candidates []string) ([]*squealx.DB, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	now := time.Now()
 	r.mu.RLock()
 	valid := make([]string, 0, len(candidates))
 	seen := make(map[string]struct{}, len(candidates))
 	for _, id := range candidates {
-		if _, duplicate := seen[id]; duplicate {
+		if _, dup := seen[id]; dup {
 			continue
 		}
-		if _, exists := r.dbs[id]; exists {
+		if _, ok := r.dbs[id]; ok {
 			valid = append(valid, id)
 			seen[id] = struct{}{}
 		}
 	}
 	if len(valid) == 0 {
 		r.mu.RUnlock()
-		return nil, errNoDBToRead
+		return nil, ErrNoDBToRead
 	}
-	selected := ""
-	if r.defaultDB != "" {
-		if _, ok := seen[r.defaultDB]; ok {
-			selected = r.defaultDB
+	healthy := make([]string, 0, len(valid))
+	for _, id := range valid {
+		if r.states[id].healthyAt(now) {
+			healthy = append(healthy, id)
 		}
 	}
-	if selected == "" {
-		selected = r.loadBalancer.Select(ctx, valid)
+	if len(healthy) == 0 {
+		if r.defaultDB != "" {
+			if _, ok := seen[r.defaultDB]; ok {
+				db := r.dbs[r.defaultDB]
+				r.mu.RUnlock()
+				return []*squealx.DB{db}, nil
+			}
+		}
+		r.mu.RUnlock()
+		return nil, fmt.Errorf("%w: %w", ErrNoHealthyDB, ErrNoDBToRead)
 	}
-	db := r.dbs[selected]
+	// The load balancer is caller-supplied code; run it without holding the
+	// resolver lock so it may safely inspect the resolver.
+	healthyCopy := append([]string(nil), healthy...)
 	r.mu.RUnlock()
-	if db == nil {
-		return nil, fmt.Errorf("dbresolver: selected database %q is unavailable", selected)
+	chosen := r.loadBalancer.Select(ctx, healthyCopy)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ordered := make([]*squealx.DB, 0, len(healthy))
+	if db, ok := r.dbs[chosen]; ok {
+		for _, id := range healthy {
+			if id == chosen {
+				ordered = append(ordered, db)
+				break
+			}
+		}
 	}
-	return db, nil
+	for _, id := range healthy {
+		if id != chosen {
+			ordered = append(ordered, r.dbs[id])
+		}
+	}
+	return ordered, nil
 }
 
+// attempt runs op against one database under its circuit breaker, recording
+// health. admitted=false means the breaker rejected the call before op ran
+// (safe to try another database, even for writes).
+func attempt[T any](r *dbResolver, db *squealx.DB, op func(*squealx.DB) (T, error)) (value T, err error, admitted bool) {
+	var lease *squealx.CircuitLease
+	if breaker := r.breakerFor(db.ID); breaker != nil {
+		lease, err = breaker.Acquire()
+		if err != nil {
+			return value, err, false
+		}
+	}
+	value, err = op(db)
+	if lease != nil {
+		lease.Done(err)
+	}
+	switch {
+	case err == nil:
+		r.markSuccess(db.ID)
+	case isDBConnectionError(err):
+		r.markFailure(db.ID, err)
+	}
+	return value, err, true
+}
+
+// executeRead runs a read with failover: healthy replicas (and other
+// non-master read databases) first, then — policy permitting — the primary.
+// Sticky contexts read the primary first and fail over to replicas. Only
+// connection errors fail over; a query error is returned as-is. Note that
+// for Query/Queryx the connection error must surface before rows are
+// returned; errors during row iteration cannot fail over.
+func executeRead[T any](r *dbResolver, ctx context.Context, filter func(*squealx.DB) bool, op func(*squealx.DB) (T, error)) (T, error) {
+	var zero T
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	masters, reads := r.roleIDs()
+	masterSet := make(map[string]struct{}, len(masters))
+	for _, id := range masters {
+		masterSet[id] = struct{}{}
+	}
+	var replicaTier, masterTier []string
+	for _, id := range reads {
+		if _, isMaster := masterSet[id]; isMaster {
+			masterTier = append(masterTier, id)
+		} else {
+			replicaTier = append(replicaTier, id)
+		}
+	}
+	// Masters not in the read set (WriteOnly) join the master tier only for
+	// sticky reads; ordinary failover must not read a write-only primary.
+	sticky := r.stickyActive(ctx)
+	if sticky {
+		masterTier = masters
+	}
+	tiers := [][]string{replicaTier, masterTier}
+	if sticky {
+		tiers = [][]string{masterTier, replicaTier}
+	} else if r.policy == WriteOnly {
+		tiers = [][]string{replicaTier}
+	}
+
+	var lastErr error
+	tried := make(map[string]struct{})
+	for _, tier := range tiers {
+		if len(tier) == 0 {
+			continue
+		}
+		ordered, err := r.orderedCandidates(ctx, tier)
+		if err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			continue
+		}
+		for _, db := range ordered {
+			if _, dup := tried[db.ID]; dup {
+				continue
+			}
+			if filter != nil && !filter(db) {
+				continue
+			}
+			tried[db.ID] = struct{}{}
+			value, err, admitted := attempt(r, db, op)
+			if err == nil {
+				return value, nil
+			}
+			lastErr = err
+			if admitted && !isDBConnectionError(err) {
+				return zero, err
+			}
+		}
+	}
+	// Final fallback: an explicitly configured default database that no tier
+	// could serve from (including a fallback-only default in no tier). This
+	// is the one case where the default receives routed reads.
+	if lastErr != nil {
+		r.mu.RLock()
+		defaultDB := r.dbs[r.defaultDB]
+		r.mu.RUnlock()
+		if defaultDB != nil {
+			if _, dup := tried[defaultDB.ID]; !dup && (filter == nil || filter(defaultDB)) {
+				value, err, admitted := attempt(r, defaultDB, op)
+				if err == nil {
+					return value, nil
+				}
+				if admitted && !isDBConnectionError(err) {
+					return zero, err
+				}
+				lastErr = err
+			}
+		}
+		return zero, lastErr
+	}
+	return zero, ErrNoDBToRead
+}
+
+func readWithFailover[T any](r *dbResolver, ctx context.Context, op func(*squealx.DB) (T, error)) (T, error) {
+	return executeRead(r, ctx, nil, op)
+}
+
+// executeWrite runs a write against the single primary (or, with
+// multi-master opt-in, a load-balanced healthy master). A write that was
+// sent and failed is never replayed to another master — its outcome is
+// ambiguous. Failover happens only when a circuit breaker rejects the call
+// before it runs. Successful writes arm the sticky-read window.
+func executeWrite[T any](r *dbResolver, ctx context.Context, filter func(*squealx.DB) bool, op func(*squealx.DB) (T, error)) (T, error) {
+	return executeWriteMode(r, ctx, filter, true, op)
+}
+
+// executeWriteMode is executeWrite with control over arming the sticky-read
+// window (Begin/Conn do not themselves write).
+func executeWriteMode[T any](r *dbResolver, ctx context.Context, filter func(*squealx.DB) bool, note bool, op func(*squealx.DB) (T, error)) (T, error) {
+	var zero T
+	if r.policy == ReadOnly {
+		return zero, ErrReadOnly
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	masters, _ := r.roleIDs()
+	if len(masters) == 0 {
+		return zero, ErrNoPrimaryDB
+	}
+	candidates := masters[:1]
+	if r.multiMaster {
+		candidates = masters
+	}
+	ordered, err := r.orderedCandidates(ctx, candidates)
+	if err != nil {
+		// No healthy master and no default fallback: still attempt the
+		// primary rather than refusing writes outright; its breaker (in
+		// attempt) remains the gate.
+		if primary := r.firstMaster(); primary != nil && (filter == nil || filter(primary)) {
+			ordered = []*squealx.DB{primary}
+		} else {
+			return zero, err
+		}
+	}
+	var lastErr error
+	for _, db := range ordered {
+		if filter != nil && !filter(db) {
+			continue
+		}
+		value, err, admitted := attempt(r, db, op)
+		if err == nil {
+			if note {
+				r.noteWrite()
+			}
+			return value, nil
+		}
+		lastErr = err
+		if admitted {
+			return zero, err
+		}
+		// Breaker rejected before execution: safe to try the next master
+		// (multi-master only; single-primary has no next).
+	}
+	if lastErr != nil {
+		return zero, lastErr
+	}
+	return zero, ErrNoPrimaryDB
+}
+
+func (r *dbResolver) resolveWrite(ctx context.Context) (*squealx.DB, error) {
+	if r.policy == ReadOnly {
+		return nil, ErrReadOnly
+	}
+	masters, _ := r.roleIDs()
+	if len(masters) == 0 {
+		return nil, ErrNoPrimaryDB
+	}
+	candidates := masters[:1]
+	if r.multiMaster {
+		candidates = masters
+	}
+	ordered, err := r.orderedCandidates(ctx, candidates)
+	if err != nil {
+		if primary := r.firstMaster(); primary != nil {
+			return primary, nil
+		}
+		return nil, err
+	}
+	return ordered[0], nil
+}
+
+func (r *dbResolver) resolveRead(ctx context.Context) (*squealx.DB, error) {
+	_, reads := r.roleIDs()
+	ordered, err := r.orderedCandidates(ctx, reads)
+	if err != nil {
+		return nil, err
+	}
+	return ordered[0], nil
+}
+
+func (r *dbResolver) GetDB(ctx context.Context, dbs []string) *squealx.DB {
+	db, _ := r.ResolveDB(ctx, dbs)
+	return db
+}
+
+// ResolveDB selects a database from the candidate IDs without panicking:
+// the load balancer chooses among healthy candidates; the default database
+// is used only as a fallback when no candidate is healthy, and only when it
+// belongs to the candidate set, so a default replica can never receive a
+// write by accident.
+func (r *dbResolver) ResolveDB(ctx context.Context, candidates []string) (*squealx.DB, error) {
+	ordered, err := r.orderedCandidates(ctx, candidates)
+	if err != nil {
+		return nil, err
+	}
+	return ordered[0], nil
+}
+
+// SetDefaultDB sets the fallback database by ID. An unknown ID is ignored;
+// an empty ID clears the default.
 func (r *dbResolver) SetDefaultDB(db string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if db != "" {
-		if _, exists := r.dbs[db]; !exists {
-			return
-		}
+	if db == "" {
+		r.defaultDB = ""
+		return
+	}
+	if _, exists := r.dbs[db]; exists {
 		r.defaultDB = db
 	}
 }
@@ -379,238 +702,248 @@ func (r *dbResolver) UseDefault() (*squealx.DB, error) {
 	defaultDB := r.defaultDB
 	r.mu.RUnlock()
 	if defaultDB == "" {
-		return nil, errors.New("no default database set")
+		return nil, ErrNoDefaultDB
 	}
 	return r.Use(defaultDB)
-}
-
-func (r *dbResolver) ReplicaDBs() (dbs []*squealx.DB) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, db := range r.replicas {
-		if val, exists := r.dbs[db]; exists {
-			dbs = append(dbs, val)
-		}
-	}
-	return
 }
 
 func (r *dbResolver) Use(db string) (*squealx.DB, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if db, exists := r.dbs[db]; exists {
-		return db, nil
+	if found, exists := r.dbs[db]; exists {
+		return found, nil
 	}
-	return nil, errors.New("no database with the provided id: " + db)
+	return nil, fmt.Errorf("%w: %q", ErrDBNotFound, db)
 }
 
-func (r *dbResolver) Register(db *squealx.DB, useAsDefault bool) {
-	if db == nil || db.ID == "" {
-		return
+func (r *dbResolver) getDB(id string) (*squealx.DB, error) {
+	if id == "" {
+		return nil, ErrEmptyDBID
 	}
+	return r.Use(id)
+}
+
+// registerLocked validates and records a database. Re-registering the same
+// *squealx.DB under its own ID is a no-op; a different database under a
+// taken ID is ErrDuplicateDB.
+func (r *dbResolver) registerLocked(db *squealx.DB) error {
+	if r.closed.Load() {
+		return ErrResolverClosed
+	}
+	if db == nil {
+		return ErrNilDB
+	}
+	if db.ID == "" {
+		return ErrEmptyDBID
+	}
+	if existing, ok := r.dbs[db.ID]; ok {
+		if existing != db {
+			return fmt.Errorf("%w: %q", ErrDuplicateDB, db.ID)
+		}
+		return nil
+	}
+	r.dbs[db.ID] = db
+	r.stateLocked(db.ID)
+	return nil
+}
+
+// RegisterDB registers a database without a read/write role (usable via Use
+// and as a default fallback). See RegisterMasterDB/RegisterReplicaDB for
+// routed roles.
+func (r *dbResolver) RegisterDB(db *squealx.DB, useAsDefault bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.dbs[db.ID]; !exists {
-		r.dbs[db.ID] = db
+	if err := r.registerLocked(db); err != nil {
+		return err
 	}
 	if useAsDefault {
 		r.defaultDB = db.ID
 	}
+	return nil
 }
 
-func (r *dbResolver) RegisterMaster(db *squealx.DB, useAsDefault bool) {
-	if db == nil || db.ID == "" {
-		return
-	}
+// RegisterMasterDB registers a primary. Under the default single-primary
+// routing, masters after the first are standbys for writes (they still
+// serve reads unless the policy is WriteOnly).
+func (r *dbResolver) RegisterMasterDB(db *squealx.DB, useAsDefault bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.masters = appendUnique(r.masters, db.ID)
-	if _, exists := r.dbs[db.ID]; !exists {
-		r.dbs[db.ID] = db
+	if err := r.registerLocked(db); err != nil {
+		return err
 	}
-	if r.policy == ReadWrite {
+	r.masters = appendUnique(r.masters, db.ID)
+	if r.policy != WriteOnly {
 		r.readDBs = appendUnique(r.readDBs, db.ID)
 	}
 	if useAsDefault {
 		r.defaultDB = db.ID
 	}
+	return nil
 }
 
-func (r *dbResolver) RegisterReplica(db *squealx.DB) {
-	if db == nil || db.ID == "" {
-		return
-	}
+// RegisterReplicaDB registers a replica and adds it to the read set, so it
+// immediately participates in read load-balancing and failover.
+func (r *dbResolver) RegisterReplicaDB(db *squealx.DB) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := r.registerLocked(db); err != nil {
+		return err
+	}
 	r.replicas = appendUnique(r.replicas, db.ID)
-	if _, exists := r.dbs[db.ID]; !exists {
-		r.dbs[db.ID] = db
-	}
+	r.readDBs = appendUnique(r.readDBs, db.ID)
+	return nil
 }
 
-func (r *dbResolver) RegisterRead(db *squealx.DB) {
-	if db == nil || db.ID == "" {
-		return
-	}
+// RegisterReadDB registers a database in the read set without marking it a
+// replica.
+func (r *dbResolver) RegisterReadDB(db *squealx.DB) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := r.registerLocked(db); err != nil {
+		return err
+	}
 	r.readDBs = appendUnique(r.readDBs, db.ID)
-	if _, exists := r.dbs[db.ID]; !exists {
-		r.dbs[db.ID] = db
-	}
+	return nil
 }
 
-func (r *dbResolver) ReadDBs() (dbs []*squealx.DB) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, db := range r.readDBs {
-		if val, exists := r.dbs[db]; exists {
-			dbs = append(dbs, val)
-		}
-	}
-	return
+// Register is RegisterDB with the historical signature; errors (nil,
+// empty or duplicate ID, closed resolver) are silently ignored. Prefer
+// RegisterDB.
+func (r *dbResolver) Register(db *squealx.DB, useAsDefault bool) {
+	_ = r.RegisterDB(db, useAsDefault)
 }
 
-func (r *dbResolver) LoadBalancer() LoadBalancer {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.loadBalancer
+// RegisterMaster is RegisterMasterDB with the historical signature; errors
+// are silently ignored. Prefer RegisterMasterDB.
+func (r *dbResolver) RegisterMaster(db *squealx.DB, useAsDefault bool) {
+	_ = r.RegisterMasterDB(db, useAsDefault)
 }
 
-func (r *dbResolver) getDB(id string) (*squealx.DB, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if id == "" {
-		return nil, errors.New("id not provided")
+// RegisterReplica is RegisterReplicaDB with the historical signature; the
+// replica joins the read set. Errors are silently ignored; prefer
+// RegisterReplicaDB.
+func (r *dbResolver) RegisterReplica(db *squealx.DB) {
+	_ = r.RegisterReplicaDB(db)
+}
+
+// RegisterRead is RegisterReadDB with the historical signature; errors are
+// silently ignored. Prefer RegisterReadDB.
+func (r *dbResolver) RegisterRead(db *squealx.DB) {
+	_ = r.RegisterReadDB(db)
+}
+
+// resetSliceDest truncates a *slice destination before a failover retry so
+// rows scanned by the failed attempt are not duplicated.
+func resetSliceDest(dest any) {
+	v := reflect.ValueOf(dest)
+	if v.Kind() == reflect.Pointer && !v.IsNil() && v.Elem().Kind() == reflect.Slice {
+		v.Elem().SetLen(0)
 	}
-	db, exists := r.dbs[id]
-	if !exists {
-		return nil, errors.New("invalid ID provided")
-	}
-	return db, nil
 }
 
 // Begin chooses a primary database and starts a transaction.
-// This supposed to be aligned with sqlx.DB.Begin.
 func (r *dbResolver) Begin() (squealx.SQLTx, error) {
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	return db.Begin()
+	return executeWriteMode(r, context.Background(), nil, false, func(db *squealx.DB) (squealx.SQLTx, error) {
+		return db.Begin()
+	})
 }
 
 // BeginTx chooses a primary database and starts a transaction.
-// This supposed to be aligned with sqlx.DB.BeginTx.
 func (r *dbResolver) BeginTx(ctx context.Context, opts *sql.TxOptions) (squealx.SQLTx, error) {
-	db, err := r.resolveWrite(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return db.BeginTx(ctx, opts)
+	return executeWriteMode(r, ctx, nil, false, func(db *squealx.DB) (squealx.SQLTx, error) {
+		return db.BeginTx(ctx, opts)
+	})
 }
 
-// BeginTxx chooses a primary database, begins a transaction and returns an *squealx.Tx
-// This supposed to be aligned with sqlx.DB.BeginTxx.
+// BeginTxx chooses a primary database and begins a transaction.
 func (r *dbResolver) BeginTxx(ctx context.Context, opts *sql.TxOptions) (*squealx.Tx, error) {
-	db, err := r.resolveWrite(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return db.BeginTxx(ctx, opts)
+	return executeWriteMode(r, ctx, nil, false, func(db *squealx.DB) (*squealx.Tx, error) {
+		return db.BeginTxx(ctx, opts)
+	})
 }
 
-// Beginx chooses a primary database, begins a transaction and returns an *squealx.Tx
-// This supposed to be aligned with sqlx.DB.Beginx.
+// Beginx chooses a primary database and begins a transaction.
 func (r *dbResolver) Beginx() (*squealx.Tx, error) {
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	return db.Beginx()
+	return executeWriteMode(r, context.Background(), nil, false, func(db *squealx.DB) (*squealx.Tx, error) {
+		return db.Beginx()
+	})
 }
 
-// BindNamed chooses a primary database and binds a query using the DB driver's bindvar type.
-// This supposed to be aligned with sqlx.DB.BindNamed.
+// BindNamed binds a query using the primary's bindvar type.
 func (r *dbResolver) BindNamed(query string, arg any) (string, []any, error) {
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
-		return "", nil, err
+	db := r.firstMaster()
+	if db == nil {
+		return "", nil, ErrNoPrimaryDB
 	}
 	return db.BindNamed(query, arg)
 }
 
 func (r *dbResolver) Paginate(query string, result any, paging squealx.Paging, params ...map[string]any) squealx.PaginatedResponse {
 	query = r.GetQueryString(query)
-	db, err := r.resolveRead(context.Background())
-	if err != nil {
-		return squealx.PaginatedResponse{Error: err}
-	}
-	makeParam := func(target *squealx.DB) *squealx.Param {
-		p := &squealx.Param{DB: target, Query: query, Paging: &paging}
+	pages, err := readWithFailover(r, context.Background(), func(db *squealx.DB) (*squealx.Pagination, error) {
+		p := &squealx.Param{DB: db, Query: query, Paging: &paging}
 		if len(params) > 0 {
 			p.Param = params[0]
 		}
-		return p
-	}
-	pages, err := squealx.Pages(makeParam(db), result)
-	if isDBConnectionError(err) {
-		if primary, resolveErr := r.resolveWrite(context.Background()); resolveErr == nil && primary != db {
-			pages, err = squealx.Pages(makeParam(primary), result)
-		}
-	}
+		return squealx.Pages(p, result)
+	})
 	if err != nil {
 		return squealx.PaginatedResponse{Error: err}
 	}
 	return squealx.PaginatedResponse{Items: result, Pagination: pages}
 }
 
-// Close closes all the databases.
+// Close stops the background health checker (if any) and closes all
+// registered databases. It is idempotent: later calls return nil.
 func (r *dbResolver) Close() error {
-	var errs []error
-	for _, db := range r.snapshotDBs() {
-		if err := db.Close(); err != nil {
-			errs = append(errs, err)
+	var err error
+	r.closeOnce.Do(func() {
+		r.closed.Store(true)
+		if r.stopHealth != nil {
+			close(r.stopHealth)
+			r.healthWG.Wait()
 		}
-	}
-	return errors.Join(errs...)
+		var errs []error
+		for _, db := range r.snapshotDBs() {
+			if db.SQLDB == nil {
+				continue
+			}
+			if closeErr := db.Close(); closeErr != nil {
+				errs = append(errs, closeErr)
+			}
+		}
+		err = errors.Join(errs...)
+	})
+	return err
 }
 
-// Conn chooses a primary database and returns a squealx.SQLConn.
-// This supposed to be aligned with sqlx.DB.Conn.
+// Conn chooses a primary database and returns a connection.
 func (r *dbResolver) Conn(ctx context.Context) (squealx.SQLConn, error) {
-	db, err := r.resolveWrite(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return db.Conn(ctx)
+	return executeWriteMode(r, ctx, nil, false, func(db *squealx.DB) (squealx.SQLConn, error) {
+		return db.Conn(ctx)
+	})
 }
 
-// Connx chooses a primary database and returns a *squealx.Conn.
-// This supposed to be aligned with sqlx.DB.Connx.
+// Connx chooses a primary database and returns a connection.
 func (r *dbResolver) Connx(ctx context.Context) (*squealx.Conn, error) {
-	db, err := r.resolveWrite(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return db.Connx(ctx)
+	return executeWriteMode(r, ctx, nil, false, func(db *squealx.DB) (*squealx.Conn, error) {
+		return db.Connx(ctx)
+	})
 }
 
-// Driver chooses a primary database and returns a driver.Driver.
-// This supposed to be aligned with sqlx.DB.Driver.
+// Driver returns the primary's driver, or nil when there is no primary.
 func (r *dbResolver) Driver() driver.Driver {
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
+	db := r.firstMaster()
+	if db == nil || db.SQLDB == nil {
 		return nil
 	}
 	return db.Driver()
 }
 
-// DriverName chooses a primary database and returns the driverName.
-// This supposed to be aligned with sqlx.DB.DriverName.
+// DriverName returns the primary's driver name, or "" when there is none.
 func (r *dbResolver) DriverName() string {
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
+	db := r.firstMaster()
+	if db == nil {
 		return ""
 	}
 	return db.DriverName()
@@ -631,155 +964,107 @@ func (r *dbResolver) GetQueryString(query string) string {
 	return q.Query
 }
 
-// Exec chooses a primary database and executes a query without returning any rows.
-// This supposed to be aligned with sqlx.DB.Exec.
+// Exec chooses a primary database and executes a query without returning rows.
 func (r *dbResolver) Exec(query string, args ...any) (sql.Result, error) {
 	query = r.GetQueryString(query)
 	if squealx.IsNamedQuery(query) && len(args) > 0 {
 		return r.NamedExec(query, args[0])
 	}
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	return db.Exec(query, args...)
+	return executeWrite(r, context.Background(), nil, func(db *squealx.DB) (sql.Result, error) {
+		return db.Exec(query, args...)
+	})
 }
 
-// ExecContext chooses a primary database and executes a query without returning any rows.
-// This supposed to be aligned with sqlx.DB.ExecContext.
+// ExecContext chooses a primary database and executes a query.
 func (r *dbResolver) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	query = r.GetQueryString(query)
 	if squealx.IsNamedQuery(query) && len(args) > 0 {
 		return r.NamedExecContext(ctx, query, args[0])
 	}
-	db, err := r.resolveWrite(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return db.ExecContext(ctx, query, args...)
+	return executeWrite(r, ctx, nil, func(db *squealx.DB) (sql.Result, error) {
+		return db.ExecContext(ctx, query, args...)
+	})
 }
 
-// Get chooses a readable database and Get using chosen DB.
-// This supposed to be aligned with sqlx.DB.Get.
+// Get chooses a readable database and scans one row, failing over on
+// connection errors (replica to replica to primary).
 func (r *dbResolver) Get(dest any, query string, args ...any) error {
 	query = r.GetQueryString(query)
-	db, err := r.resolveRead(context.Background())
-	if err != nil {
-		return err
-	}
-	err = db.Get(dest, query, args...)
-	if isDBConnectionError(err) {
-		if primary, resolveErr := r.resolveWrite(context.Background()); resolveErr == nil && primary != db {
-			err = primary.Get(dest, query, args...)
-		}
-	}
+	_, err := readWithFailover(r, context.Background(), func(db *squealx.DB) (struct{}, error) {
+		return struct{}{}, db.Get(dest, query, args...)
+	})
 	return err
 }
 
-// GetContext chooses a readable database and Get using chosen DB.
-// This supposed to be aligned with sqlx.DB.GetContext.
+// GetContext is Get with a context; a sticky context reads the primary.
 func (r *dbResolver) GetContext(ctx context.Context, dest any, query string, args ...any) error {
 	query = r.GetQueryString(query)
-	db, err := r.resolveRead(ctx)
-	if err != nil {
-		return err
-	}
-	err = db.GetContext(ctx, dest, query, args...)
-	if isDBConnectionError(err) {
-		if primary, resolveErr := r.resolveWrite(ctx); resolveErr == nil && primary != db {
-			err = primary.GetContext(ctx, dest, query, args...)
-		}
-	}
+	_, err := readWithFailover(r, ctx, func(db *squealx.DB) (struct{}, error) {
+		return struct{}{}, db.GetContext(ctx, dest, query, args...)
+	})
 	return err
 }
 
-// MapperFunc sets the mapper function for the all primary databases and secondary databases.
+// MapperFunc sets the mapper function for all databases.
 func (r *dbResolver) MapperFunc(mf func(string) string) {
 	for _, db := range r.snapshotDBs() {
 		db.MapperFunc(mf)
 	}
 }
 
-// MustBegin chooses a primary database, starts a transaction and returns an *squealx.Tx or panic.
-// This supposed to be aligned with sqlx.DB.MustBegin.
+// MustBegin starts a transaction on the primary or panics.
 func (r *dbResolver) MustBegin() *squealx.Tx {
-	db, err := r.resolveWrite(context.Background())
+	tx, err := r.Beginx()
 	if err != nil {
 		panic(err)
 	}
-	return db.MustBegin()
+	return tx
 }
 
-// MustBeginTx chooses a primary database, starts a transaction and returns an *squealx.Tx or panic.
-// This supposed to be aligned with sqlx.DB.MustBeginTx.
+// MustBeginTx starts a transaction on the primary or panics.
 func (r *dbResolver) MustBeginTx(ctx context.Context, opts *sql.TxOptions) *squealx.Tx {
-	db, err := r.resolveWrite(ctx)
+	tx, err := r.BeginTxx(ctx, opts)
 	if err != nil {
 		panic(err)
 	}
-	return db.MustBeginTx(ctx, opts)
+	return tx
 }
 
-// MustExec chooses a primary database and executes a query or panic.
-// This supposed to be aligned with sqlx.DB.MustExec.
+// MustExec executes on the primary or panics.
 func (r *dbResolver) MustExec(query string, args ...any) sql.Result {
-	query = r.GetQueryString(query)
-	db, err := r.resolveWrite(context.Background())
+	result, err := r.Exec(query, args...)
 	if err != nil {
 		panic(err)
 	}
-	if squealx.IsNamedQuery(query) && len(args) > 0 {
-		rs, err := db.NamedExec(query, args[0])
-		if err != nil {
-			panic(err)
-		}
-		return rs
-	}
-	return db.MustExec(query, args...)
+	return result
 }
 
-// MustExecContext chooses a primary database and executes a query or panic.
-// This supposed to be aligned with sqlx.DB.MustExecContext.
+// MustExecContext executes on the primary or panics.
 func (r *dbResolver) MustExecContext(ctx context.Context, query string, args ...any) sql.Result {
-	query = r.GetQueryString(query)
-	db, err := r.resolveWrite(ctx)
+	result, err := r.ExecContext(ctx, query, args...)
 	if err != nil {
 		panic(err)
 	}
-	if squealx.IsNamedQuery(query) && len(args) > 0 {
-		rs, err := db.NamedExecContext(ctx, query, args[0])
-		if err != nil {
-			panic(err)
-		}
-		return rs
-	}
-	return db.MustExecContext(ctx, query, args...)
+	return result
 }
 
-// NamedExec chooses a primary database and then executes a named query.
-// This supposed to be aligned with sqlx.DB.NamedExec.
+// NamedExec chooses a primary database and executes a named query.
 func (r *dbResolver) NamedExec(query string, arg any) (sql.Result, error) {
 	query = r.GetQueryString(query)
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	return db.NamedExec(query, arg)
+	return executeWrite(r, context.Background(), nil, func(db *squealx.DB) (sql.Result, error) {
+		return db.NamedExec(query, arg)
+	})
 }
 
-// NamedExecContext chooses a primary database and then executes a named query.
-// This supposed to be aligned with sqlx.DB.NamedExecContext.
+// NamedExecContext chooses a primary database and executes a named query.
 func (r *dbResolver) NamedExecContext(ctx context.Context, query string, arg any) (sql.Result, error) {
 	query = r.GetQueryString(query)
-	db, err := r.resolveWrite(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return db.NamedExecContext(ctx, query, arg)
+	return executeWrite(r, ctx, nil, func(db *squealx.DB) (sql.Result, error) {
+		return db.NamedExecContext(ctx, query, arg)
+	})
 }
 
-// NamedQuery chooses a readable database and then executes a named query.
-// This supposed to be aligned with sqlx.DB.NamedQuery.
+// NamedQuery chooses a readable database and executes a named query.
 func (r *dbResolver) NamedQuery(query string, arg any) (*squealx.Rows, error) {
 	query = r.GetQueryString(query)
 	return readWithFailover(r, context.Background(), func(db *squealx.DB) (*squealx.Rows, error) {
@@ -787,8 +1072,7 @@ func (r *dbResolver) NamedQuery(query string, arg any) (*squealx.Rows, error) {
 	})
 }
 
-// NamedQueryContext chooses a readable database and then executes a named query.
-// This supposed to be aligned with sqlx.DB.NamedQueryContext.
+// NamedQueryContext chooses a readable database and executes a named query.
 func (r *dbResolver) NamedQueryContext(ctx context.Context, query string, arg any) (*squealx.Rows, error) {
 	query = r.GetQueryString(query)
 	return readWithFailover(r, ctx, func(db *squealx.DB) (*squealx.Rows, error) {
@@ -796,324 +1080,149 @@ func (r *dbResolver) NamedQueryContext(ctx context.Context, query string, arg an
 	})
 }
 
-// Ping sends a ping to the all databases.
+// Ping pings all databases, recording health, and joins any errors.
 func (r *dbResolver) Ping() error {
-	var errs []error
-	for _, db := range r.snapshotDBs() {
-		if err := db.Ping(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if errs != nil {
-		return errors.Join(errs...)
-	}
-	return nil
+	return r.PingContext(context.Background())
 }
 
-// PingContext sends a ping to the all databases.
+// PingContext pings all databases, recording health, and joins any errors.
 func (r *dbResolver) PingContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var errs []error
 	for _, db := range r.snapshotDBs() {
+		if db.SQLDB == nil {
+			errs = append(errs, fmt.Errorf("%w: %q", ErrNilDB, db.ID))
+			continue
+		}
 		if err := db.PingContext(ctx); err != nil {
+			if isDBConnectionError(err) {
+				r.markFailure(db.ID, err)
+			}
 			errs = append(errs, err)
+		} else {
+			r.markSuccess(db.ID)
 		}
 	}
-	if errs != nil {
-		return errors.Join(errs...)
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
-// Prepare returns a Stmt which can be used sql.Stmt instead.
-// This supposed to be aligned with sqlx.DB.Prepare.
+// prepareAll prepares query once per unique database across masters and
+// read databases. On any failure every already-prepared statement is closed
+// before returning the joined error, so partial prepares never leak.
+func prepareAll[T any](r *dbResolver, query string, prepare func(*squealx.DB) (T, error), closeStmt func(T) error) (masters, reads []string, masterStmts, replicaStmts map[*squealx.DB]T, err error) {
+	masters, reads = r.roleIDs()
+	query = r.GetQueryString(query)
+	masterStmts = make(map[*squealx.DB]T, len(masters))
+	replicaStmts = make(map[*squealx.DB]T, len(reads))
+	prepared := make(map[string]T)
+	var errs []error
+	prepareFor := func(id string) (T, bool) {
+		var zero T
+		if stmt, ok := prepared[id]; ok {
+			return stmt, true
+		}
+		db, dbErr := r.getDB(id)
+		if dbErr != nil {
+			errs = append(errs, dbErr)
+			return zero, false
+		}
+		stmt, prepErr := prepare(db)
+		if prepErr != nil {
+			if isDBConnectionError(prepErr) {
+				r.markFailure(id, prepErr)
+			}
+			errs = append(errs, prepErr)
+			return zero, false
+		}
+		prepared[id] = stmt
+		return stmt, true
+	}
+	for _, id := range masters {
+		if stmt, ok := prepareFor(id); ok {
+			db, _ := r.getDB(id)
+			masterStmts[db] = stmt
+		}
+	}
+	for _, id := range reads {
+		if stmt, ok := prepareFor(id); ok {
+			db, _ := r.getDB(id)
+			replicaStmts[db] = stmt
+		}
+	}
+	if len(errs) > 0 {
+		for _, stmt := range prepared {
+			if closeErr := closeStmt(stmt); closeErr != nil {
+				errs = append(errs, closeErr)
+			}
+		}
+		return nil, nil, nil, nil, errors.Join(errs...)
+	}
+	return masters, reads, masterStmts, replicaStmts, nil
+}
+
+func (r *dbResolver) prepareStmt(ctx context.Context, query string) (Stmt, error) {
+	prepare := func(db *squealx.DB) (*squealx.Stmt, error) {
+		if ctx != nil {
+			return db.PreparexContext(ctx, query)
+		}
+		return db.Preparex(query)
+	}
+	masters, reads, masterStmts, replicaStmts, err := prepareAll(r, query, prepare, func(s *squealx.Stmt) error { return s.Close() })
+	if err != nil {
+		return nil, err
+	}
+	return &stmt{masters: masters, readReplicas: reads, masterStmts: masterStmts, replicaStmts: replicaStmts, db: r}, nil
+}
+
+func (r *dbResolver) prepareNamedStmt(ctx context.Context, query string) (NamedStmt, error) {
+	prepare := func(db *squealx.DB) (*squealx.NamedStmt, error) {
+		if ctx != nil {
+			return db.PrepareNamedContext(ctx, query)
+		}
+		return db.PrepareNamed(query)
+	}
+	masters, reads, masterStmts, replicaStmts, err := prepareAll(r, query, prepare, func(s *squealx.NamedStmt) error { return s.Close() })
+	if err != nil {
+		return nil, err
+	}
+	return &namedStmt{masters: masters, readReplicas: reads, masterStmts: masterStmts, replicaStmts: replicaStmts, db: r}, nil
+}
+
+// Prepare prepares the query on every master and read database. If any
+// prepare fails, the statements already prepared are closed.
 func (r *dbResolver) Prepare(query string) (Stmt, error) {
-	masters, readDBs := r.roleIDs()
-	query = r.GetQueryString(query)
-	primaryDBStmts := make(map[*squealx.DB]*squealx.Stmt, len(masters))
-	readDBStmts := make(map[*squealx.DB]*squealx.Stmt, len(readDBs))
-
-	var errs []error
-	for _, id := range masters {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.Preparex(query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		primaryDBStmts[db] = stmt
-	}
-	for _, id := range readDBs {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.Preparex(query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		readDBStmts[db] = stmt
-	}
-	if errs != nil {
-		return nil, errors.Join(errs...)
-	}
-
-	return &stmt{
-		masters:      masters,
-		readReplicas: readDBs,
-		masterStmts:  primaryDBStmts,
-		replicaStmts: readDBStmts,
-		db:           r,
-	}, nil
+	return r.prepareStmt(nil, query)
 }
 
-// PrepareContext returns a Stmt which can be used sql.Stmt instead.
-// This supposed to be aligned with sqlx.DB.PrepareContext.
+// PrepareContext is Prepare with a context.
 func (r *dbResolver) PrepareContext(ctx context.Context, query string) (Stmt, error) {
-	masters, readDBs := r.roleIDs()
-	query = r.GetQueryString(query)
-	primaryDBStmts := make(map[*squealx.DB]*squealx.Stmt, len(masters))
-	readDBStmts := make(map[*squealx.DB]*squealx.Stmt, len(readDBs))
-
-	var errs []error
-	for _, id := range masters {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.PreparexContext(ctx, query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		primaryDBStmts[db] = stmt
-	}
-	for _, id := range readDBs {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.PreparexContext(ctx, query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		readDBStmts[db] = stmt
-	}
-	if errs != nil {
-		return nil, errors.Join(errs...)
-	}
-
-	return &stmt{
-		masters:      masters,
-		readReplicas: readDBs,
-		masterStmts:  primaryDBStmts,
-		replicaStmts: readDBStmts,
-		db:           r,
-	}, nil
+	return r.prepareStmt(ctx, query)
 }
 
-// PrepareNamed returns an NamedStmt which can be used sqlx.NamedStmt instead.
-// This supposed to be aligned with sqlx.DB.PrepareNamed.
+// PrepareNamed prepares a named query on every master and read database,
+// closing already-prepared statements on partial failure.
 func (r *dbResolver) PrepareNamed(query string) (NamedStmt, error) {
-	masters, readDBs := r.roleIDs()
-	query = r.GetQueryString(query)
-	primaryDBStmts := make(map[*squealx.DB]*squealx.NamedStmt, len(masters))
-	readDBStmts := make(map[*squealx.DB]*squealx.NamedStmt, len(readDBs))
-
-	var errs []error
-	for _, id := range masters {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.PrepareNamed(query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		primaryDBStmts[db] = stmt
-	}
-	for _, id := range readDBs {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.PrepareNamed(query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		readDBStmts[db] = stmt
-	}
-	if errs != nil {
-		return nil, errors.Join(errs...)
-	}
-
-	return &namedStmt{
-		masters:      masters,
-		readReplicas: readDBs,
-		masterStmts:  primaryDBStmts,
-		replicaStmts: readDBStmts,
-		db:           r,
-	}, nil
+	return r.prepareNamedStmt(nil, query)
 }
 
-// PrepareNamedContext returns an NamedStmt which can be used sqlx.NamedStmt instead.
-// This supposed to be aligned with sqlx.DB.PrepareNamedContext.
+// PrepareNamedContext is PrepareNamed with a context.
 func (r *dbResolver) PrepareNamedContext(ctx context.Context, query string) (NamedStmt, error) {
-	masters, readDBs := r.roleIDs()
-	query = r.GetQueryString(query)
-	primaryDBStmts := make(map[*squealx.DB]*squealx.NamedStmt, len(masters))
-	readDBStmts := make(map[*squealx.DB]*squealx.NamedStmt, len(readDBs))
-
-	var errs []error
-	for _, id := range masters {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.PrepareNamedContext(ctx, query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		primaryDBStmts[db] = stmt
-	}
-	for _, id := range readDBs {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.PrepareNamedContext(ctx, query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		readDBStmts[db] = stmt
-	}
-	if errs != nil {
-		return nil, errors.Join(errs...)
-	}
-
-	return &namedStmt{
-		masters:      masters,
-		readReplicas: readDBs,
-		masterStmts:  primaryDBStmts,
-		replicaStmts: readDBStmts,
-		db:           r,
-	}, nil
+	return r.prepareNamedStmt(ctx, query)
 }
 
-// Preparex returns an Stmt which can be used sqlx.Stmt instead.
-// This supposed to be aligned with sqlx.DB.Preparex.
+// Preparex is Prepare (sqlx naming).
 func (r *dbResolver) Preparex(query string) (Stmt, error) {
-	masters, readDBs := r.roleIDs()
-	query = r.GetQueryString(query)
-	primaryDBStmts := make(map[*squealx.DB]*squealx.Stmt, len(masters))
-	readDBStmts := make(map[*squealx.DB]*squealx.Stmt, len(readDBs))
-
-	var errs []error
-	for _, id := range masters {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.Preparex(query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		primaryDBStmts[db] = stmt
-	}
-	for _, id := range readDBs {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.Preparex(query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		readDBStmts[db] = stmt
-	}
-	if errs != nil {
-		return nil, errors.Join(errs...)
-	}
-
-	return &stmt{
-		masters:      masters,
-		readReplicas: readDBs,
-		masterStmts:  primaryDBStmts,
-		replicaStmts: readDBStmts,
-		db:           r,
-	}, nil
+	return r.prepareStmt(nil, query)
 }
 
-// PreparexContext returns a Stmt which can be used sqlx.Stmt instead.
-// This supposed to be aligned with sqlx.DB.PreparexContext.
+// PreparexContext is PrepareContext (sqlx naming).
 func (r *dbResolver) PreparexContext(ctx context.Context, query string) (Stmt, error) {
-	masters, readDBs := r.roleIDs()
-	query = r.GetQueryString(query)
-	primaryDBStmts := make(map[*squealx.DB]*squealx.Stmt, len(masters))
-	readDBStmts := make(map[*squealx.DB]*squealx.Stmt, len(readDBs))
-
-	var errs []error
-	for _, id := range masters {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.PreparexContext(ctx, query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		primaryDBStmts[db] = stmt
-	}
-	for _, id := range readDBs {
-		db, err := r.getDB(id)
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := db.PreparexContext(ctx, query)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		readDBStmts[db] = stmt
-	}
-	if errs != nil {
-		return nil, errors.Join(errs...)
-	}
-
-	return &stmt{
-		masters:      masters,
-		readReplicas: readDBs,
-		masterStmts:  primaryDBStmts,
-		replicaStmts: readDBStmts,
-		db:           r,
-	}, nil
+	return r.prepareStmt(ctx, query)
 }
 
-// Query chooses a readable database, executes the query and executes a query that returns sql.Rows.
-// This supposed to be aligned with sqlx.DB.Query.
+// Query chooses a readable database and executes the query with failover.
 func (r *dbResolver) Query(query string, args ...any) (squealx.SQLRows, error) {
 	query = r.GetQueryString(query)
 	return readWithFailover(r, context.Background(), func(db *squealx.DB) (squealx.SQLRows, error) {
@@ -1121,8 +1230,7 @@ func (r *dbResolver) Query(query string, args ...any) (squealx.SQLRows, error) {
 	})
 }
 
-// QueryContext chooses a readable database, executes the query and executes a query that returns sql.Rows.
-// This supposed to be aligned with sqlx.DB.QueryContext.
+// QueryContext chooses a readable database and executes the query.
 func (r *dbResolver) QueryContext(ctx context.Context, query string, args ...any) (squealx.SQLRows, error) {
 	query = r.GetQueryString(query)
 	return readWithFailover(r, ctx, func(db *squealx.DB) (squealx.SQLRows, error) {
@@ -1130,64 +1238,50 @@ func (r *dbResolver) QueryContext(ctx context.Context, query string, args ...any
 	})
 }
 
-// QueryRow chooses a readable database, executes the query and executes a query that returns sql.Row.
-// This supposed to be aligned with sqlx.DB.QueryRow.
+// QueryRow chooses a readable database and returns a row. It never returns
+// nil: selection/failover failures come back as an error row.
 func (r *dbResolver) QueryRow(query string, args ...any) squealx.SQLRow {
-	query = r.GetQueryString(query)
-	row, err := readWithFailover(r, context.Background(), func(db *squealx.DB) (squealx.SQLRow, error) {
-		row := db.QueryRow(query, args...)
-		return row, row.Err()
-	})
-	if err != nil {
-		return squealx.NewErrorRow(err)
-	}
-	return row
+	return r.QueryRowx(query, args...)
 }
 
-// QueryRowContext chooses a readable database, executes the query and executes a query that returns sql.Row.
-// This supposed to be aligned with sqlx.DB.QueryRowContext.
+// QueryRowContext is QueryRow with a context; never nil.
 func (r *dbResolver) QueryRowContext(ctx context.Context, query string, args ...any) squealx.SQLRow {
-	query = r.GetQueryString(query)
-	row, err := readWithFailover(r, ctx, func(db *squealx.DB) (squealx.SQLRow, error) {
-		row := db.QueryRowContext(ctx, query, args...)
-		return row, row.Err()
-	})
-	if err != nil {
-		return squealx.NewErrorRow(err)
-	}
-	return row
+	return r.QueryRowxContext(ctx, query, args...)
 }
 
-// QueryRowx chooses a readable database, queries the database and returns an *squealx.Row.
-// This supposed to be aligned with sqlx.DB.QueryRowx.
+// QueryRowx chooses a readable database and returns a row; never nil.
 func (r *dbResolver) QueryRowx(query string, args ...any) *squealx.Row {
 	query = r.GetQueryString(query)
 	row, err := readWithFailover(r, context.Background(), func(db *squealx.DB) (*squealx.Row, error) {
 		row := db.QueryRowx(query, args...)
+		if row == nil {
+			return nil, ErrNoDBToRead
+		}
 		return row, row.Err()
 	})
-	if err != nil {
+	if err != nil || row == nil {
 		return squealx.NewErrorRow(err)
 	}
 	return row
 }
 
-// QueryRowxContext chooses a readable database, queries the database and returns an *squealx.Row.
-// This supposed to be aligned with sqlx.DB.QueryRowxContext.
+// QueryRowxContext is QueryRowx with a context; never nil.
 func (r *dbResolver) QueryRowxContext(ctx context.Context, query string, args ...any) *squealx.Row {
 	query = r.GetQueryString(query)
 	row, err := readWithFailover(r, ctx, func(db *squealx.DB) (*squealx.Row, error) {
 		row := db.QueryRowxContext(ctx, query, args...)
+		if row == nil {
+			return nil, ErrNoDBToRead
+		}
 		return row, row.Err()
 	})
-	if err != nil {
+	if err != nil || row == nil {
 		return squealx.NewErrorRow(err)
 	}
 	return row
 }
 
-// Queryx chooses a readable database, queries the database and returns an *squealx.Rows.
-// This supposed to be aligned with sqlx.DB.Queryx.
+// Queryx chooses a readable database and executes the query with failover.
 func (r *dbResolver) Queryx(query string, args ...any) (*squealx.Rows, error) {
 	query = r.GetQueryString(query)
 	return readWithFailover(r, context.Background(), func(db *squealx.DB) (*squealx.Rows, error) {
@@ -1195,8 +1289,7 @@ func (r *dbResolver) Queryx(query string, args ...any) (*squealx.Rows, error) {
 	})
 }
 
-// QueryxContext chooses a readable database, queries the database and returns an *squealx.Rows.
-// This supposed to be aligned with sqlx.DB.QueryxContext.
+// QueryxContext chooses a readable database and executes the query.
 func (r *dbResolver) QueryxContext(ctx context.Context, query string, args ...any) (*squealx.Rows, error) {
 	query = r.GetQueryString(query)
 	return readWithFailover(r, ctx, func(db *squealx.DB) (*squealx.Rows, error) {
@@ -1204,51 +1297,49 @@ func (r *dbResolver) QueryxContext(ctx context.Context, query string, args ...an
 	})
 }
 
-// Rebind chooses a primary database and
-// transforms a query from QUESTION to the DB driver's bindvar type.
-// This supposed to be aligned with sqlx.DB.Rebind.
+// Rebind transforms a query using the primary's bindvar type.
 func (r *dbResolver) Rebind(query string) string {
 	query = r.GetQueryString(query)
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
+	db := r.firstMaster()
+	if db == nil {
 		return query
 	}
 	return db.Rebind(query)
 }
 
-// Select chooses a readable database and execute SELECT using chosen DB.
-// This supposed to be aligned with sqlx.DB.Select.
+// Select chooses a readable database and scans all rows, failing over on
+// connection errors. The destination slice is truncated before a retry so
+// partially scanned rows are not duplicated.
 func (r *dbResolver) Select(dest any, query string, args ...any) error {
 	query = r.GetQueryString(query)
+	attempts := 0
 	_, err := readWithFailover(r, context.Background(), func(db *squealx.DB) (struct{}, error) {
+		attempts++
+		if attempts > 1 {
+			resetSliceDest(dest)
+		}
 		return struct{}{}, db.Select(dest, query, args...)
 	})
 	return err
 }
 
 func (r *dbResolver) ExecWithReturn(query string, args any) error {
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
-		return err
-	}
-	return db.ExecWithReturn(query, args)
+	query = r.GetQueryString(query)
+	_, err := executeWrite(r, context.Background(), nil, func(db *squealx.DB) (struct{}, error) {
+		return struct{}{}, db.ExecWithReturn(query, args)
+	})
+	return err
 }
+
 func (r *dbResolver) LazyExec(query string) func(args ...any) (sql.Result, error) {
 	return func(args ...any) (sql.Result, error) {
-		db, err := r.resolveWrite(context.Background())
-		if err != nil {
-			return nil, err
-		}
-		return db.LazyExec(query)(args...)
+		return r.Exec(query, args...)
 	}
 }
+
 func (r *dbResolver) LazyExecWithReturn(query string) func(args any) error {
 	return func(args any) error {
-		db, err := r.resolveWrite(context.Background())
-		if err != nil {
-			return err
-		}
-		return db.LazyExecWithReturn(query)(args)
+		return r.ExecWithReturn(query, args)
 	}
 }
 
@@ -1258,18 +1349,21 @@ func (r *dbResolver) LazySelect(query string) func(dest any, args ...any) error 
 	}
 }
 
-// NamedSelect chooses a readable database and execute SELECT using chosen DB.
-// This supposed to be aligned with sqlx.DB.Select.
+// NamedSelect chooses a readable database and scans all rows.
 func (r *dbResolver) NamedSelect(dest any, query string, args any) error {
 	query = r.GetQueryString(query)
+	attempts := 0
 	_, err := readWithFailover(r, context.Background(), func(db *squealx.DB) (struct{}, error) {
+		attempts++
+		if attempts > 1 {
+			resetSliceDest(dest)
+		}
 		return struct{}{}, db.NamedSelect(dest, query, args)
 	})
 	return err
 }
 
-// NamedGet chooses a readable database and execute SELECT using chosen DB.
-// This supposed to be aligned with sqlx.DB.Select.
+// NamedGet chooses a readable database and scans one row.
 func (r *dbResolver) NamedGet(dest any, query string, args any) error {
 	query = r.GetQueryString(query)
 	_, err := readWithFailover(r, context.Background(), func(db *squealx.DB) (struct{}, error) {
@@ -1278,73 +1372,86 @@ func (r *dbResolver) NamedGet(dest any, query string, args any) error {
 	return err
 }
 
-// SelectContext chooses a readable database and execute SELECT using chosen DB.
-// This supposed to be aligned with sqlx.DB.SelectContext.
+// SelectContext chooses a readable database and scans all rows.
 func (r *dbResolver) SelectContext(ctx context.Context, dest any, query string, args ...any) error {
 	query = r.GetQueryString(query)
+	attempts := 0
 	_, err := readWithFailover(r, ctx, func(db *squealx.DB) (struct{}, error) {
+		attempts++
+		if attempts > 1 {
+			resetSliceDest(dest)
+		}
 		return struct{}{}, db.SmartSelectContext(ctx, dest, query, args...)
 	})
 	return err
 }
 
-// NamedSelectContext chooses a readable database and execute SELECT using chosen DB.
-// This supposed to be aligned with sqlx.DB.SelectContext.
+// NamedSelectContext chooses a readable database and scans all rows.
 func (r *dbResolver) NamedSelectContext(ctx context.Context, dest any, query string, args ...any) error {
 	if len(args) == 0 {
 		return errors.New("dbresolver: named select requires arguments")
 	}
 	query = r.GetQueryString(query)
+	attempts := 0
 	_, err := readWithFailover(r, ctx, func(db *squealx.DB) (struct{}, error) {
+		attempts++
+		if attempts > 1 {
+			resetSliceDest(dest)
+		}
 		return struct{}{}, db.SmartSelectContext(ctx, dest, query, args[0])
 	})
 	return err
 }
 
-// SetConnMaxIdleTime sets the maximum amount of time a connection may be idle to all databases.
+// SetConnMaxIdleTime sets the limit on all databases.
 func (r *dbResolver) SetConnMaxIdleTime(d time.Duration) {
 	for _, db := range r.snapshotDBs() {
-		db.SetConnMaxIdleTime(d)
+		if db.SQLDB != nil {
+			db.SetConnMaxIdleTime(d)
+		}
 	}
 }
 
-// SetConnMaxLifetime sets the maximum amount of time a connection may be reused to all databases.
+// SetConnMaxLifetime sets the limit on all databases.
 func (r *dbResolver) SetConnMaxLifetime(d time.Duration) {
 	for _, db := range r.snapshotDBs() {
-		db.SetConnMaxLifetime(d)
+		if db.SQLDB != nil {
+			db.SetConnMaxLifetime(d)
+		}
 	}
 }
 
-// SetMaxIdleConns sets the maximum number of connections in the idle connection pool to all databases.
+// SetMaxIdleConns sets the limit on all databases.
 func (r *dbResolver) SetMaxIdleConns(n int) {
 	for _, db := range r.snapshotDBs() {
-		db.SetMaxIdleConns(n)
+		if db.SQLDB != nil {
+			db.SetMaxIdleConns(n)
+		}
 	}
 }
 
-// SetMaxOpenConns sets the maximum number of open connections to all databases.
+// SetMaxOpenConns sets the limit on all databases.
 func (r *dbResolver) SetMaxOpenConns(n int) {
 	for _, db := range r.snapshotDBs() {
-		db.SetMaxOpenConns(n)
+		if db.SQLDB != nil {
+			db.SetMaxOpenConns(n)
+		}
 	}
 }
 
-// Stats returns first primary database statistics.
+// Stats returns the primary's pool statistics.
 func (r *dbResolver) Stats() sql.DBStats {
-	db, err := r.resolveWrite(context.Background())
-	if err != nil || db == nil {
+	db := r.firstMaster()
+	if db == nil || db.SQLDB == nil {
 		return sql.DBStats{}
 	}
 	return db.Stats()
 }
 
-// Unsafe chose a primary database and returns a version of DB
-// which will silently succeed to scan
-// when columns in the SQL result have no fields in the destination struct.
-// This supposed to be aligned with sqlx.DB.Unsafe.
+// Unsafe returns an unsafe view of the primary, or nil with no primary.
 func (r *dbResolver) Unsafe() *squealx.DB {
-	db, err := r.resolveWrite(context.Background())
-	if err != nil {
+	db := r.firstMaster()
+	if db == nil {
 		return nil
 	}
 	return db.Unsafe()

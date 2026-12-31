@@ -1,5 +1,15 @@
 # Squealx Production Hardening Audit
 
+> **Superseded (2026-12-31).** This document describes an earlier hardening
+> pass. A later audit (2026-12-31) found defects this document did not
+> catch — including resource-scope cross-tenant leaks, silent scan
+> corruption, template interpolation of argument values, resolver routing
+> bugs, failing root tests despite the "Validation completed" claims
+> below, and unbuildable submodules — and the v0.1.0 release addresses
+> them with breaking changes. Do not rely on the validation or readiness
+> claims below; see CHANGELOG.md (v0.1.0 breaking changes) and
+> SECURITY.md for the current state. Retained for history only.
+
 Audit baseline: uploaded repository snapshot, locally initialized as Git commit `e0e2972`.
 
 ## Implemented corrections
@@ -90,7 +100,7 @@ These are environment/infrastructure validations rather than unimplemented sourc
 2. Run benchmarks with the production schema, driver configuration, network latency, and pool limits.
 3. Configure database-native statement/lock timeouts, least-privilege accounts, TLS verification, secrets rotation, backups, and failover.
 4. For non-`RETURNING` drivers, `ExecWithReturnContext` uses metadata plus a follow-up primary-key read. Use an explicit application transaction when the fetched state must be isolated from concurrent updates.
-5. Choose and add a license before external distribution; selecting a license is a legal/product-owner decision.
+5. ~~Choose and add a license before external distribution~~ — done in v0.1.0 (MIT, see LICENSE).
 6. Define an organization-specific support window for Go and database server versions.
 
 ## Recommended CI gates

@@ -3,6 +3,7 @@ package jsonbq
 import (
 	"context"
 	"database/sql"
+	"errors"
 
 	sqlx "github.com/oarkflow/squealx"
 )
@@ -17,6 +18,7 @@ type DeleteQuery struct {
 	table      string
 	conditions []Condition
 	returning  []string
+	allowAll   bool
 }
 
 // Where adds WHERE conditions
@@ -25,42 +27,50 @@ func (d *DeleteQuery) Where(conds ...Condition) *DeleteQuery {
 	return d
 }
 
-// Returning adds RETURNING clause
+// AllowAll explicitly permits deleting every row. Without a Where
+// condition or AllowAll, BuildE/Exec fail with ErrWholeTableWrite.
+func (d *DeleteQuery) AllowAll() *DeleteQuery {
+	d.allowAll = true
+	return d
+}
+
+// Returning adds a RETURNING clause of plain/qualified identifiers or *.
 func (d *DeleteQuery) Returning(cols ...string) *DeleteQuery {
 	d.returning = cols
 	return d
 }
 
-// Build generates SQL and args
+// Build generates SQL and args, returning empty SQL on a build error;
+// use BuildE to see it. Execution methods return the error directly.
 func (d *DeleteQuery) Build() (string, []any) {
+	sql, args, err := d.BuildE()
+	if err != nil {
+		return "", nil
+	}
+	return sql, args
+}
+
+// BuildE is Build with the build error returned. A delete with no Where
+// condition requires AllowAll.
+func (d *DeleteQuery) BuildE() (string, []any, error) {
+	if countNonNilConditions(d.conditions) == 0 && !d.allowAll {
+		return "", nil, ErrWholeTableWrite
+	}
 	q := &Query{}
 
 	q.sql.WriteString("DELETE FROM ")
-	q.sql.WriteString(d.table)
+	q.writeTableRef(d.table)
 
-	// WHERE
-	if len(d.conditions) > 0 {
+	if countNonNilConditions(d.conditions) > 0 {
 		q.sql.WriteString(" WHERE ")
-		for i, cond := range d.conditions {
-			if i > 0 {
-				q.sql.WriteString(" AND ")
-			}
-			cond.Build(q, d.columnName)
-		}
+		writeConditions(q, d.columnName, d.conditions)
 	}
 
-	// RETURNING
-	if len(d.returning) > 0 {
-		q.sql.WriteString(" RETURNING ")
-		for idx, col := range d.returning {
-			if idx > 0 {
-				q.sql.WriteString(", ")
-			}
-			q.sql.WriteString(col)
-		}
+	q.writeReturning(d.returning)
+	if q.err != nil {
+		return "", nil, q.err
 	}
-
-	return q.String(), q.Args()
+	return q.String(), q.Args(), nil
 }
 
 // Exec executes the delete
@@ -80,9 +90,15 @@ func (d *DeleteQuery) ExecContext(ctx context.Context) (sql.Result, error) {
 		}
 	}
 
-	sql, args := d.Build()
+	sql, args, err := d.BuildE()
+	if err != nil {
+		return nil, err
+	}
 	if d.tx != nil {
 		return d.tx.ExecContext(ctx, sql, args...)
+	}
+	if d.db == nil {
+		return nil, errors.New("jsonbq: nil database")
 	}
 	return d.db.ExecContext(ctx, sql, args...)
 }
@@ -104,9 +120,15 @@ func (d *DeleteQuery) GetContext(ctx context.Context, dest any) error {
 		}
 	}
 
-	sql, args := d.Build()
+	sql, args, err := d.BuildE()
+	if err != nil {
+		return err
+	}
 	if d.tx != nil {
 		return d.tx.GetContext(ctx, dest, sql, args...)
+	}
+	if d.db == nil {
+		return errors.New("jsonbq: nil database")
 	}
 	return d.db.GetContext(ctx, dest, sql, args...)
 }
@@ -128,9 +150,15 @@ func (d *DeleteQuery) SelectContext(ctx context.Context, dest any) error {
 		}
 	}
 
-	sql, args := d.Build()
+	sql, args, err := d.BuildE()
+	if err != nil {
+		return err
+	}
 	if d.tx != nil {
 		return d.tx.SelectContext(ctx, dest, sql, args...)
+	}
+	if d.db == nil {
+		return errors.New("jsonbq: nil database")
 	}
 	return d.db.SelectContext(ctx, dest, sql, args...)
 }

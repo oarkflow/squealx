@@ -78,8 +78,8 @@ func (e *ParseError) Error() string {
 }
 
 var (
-	// ErrQueryNotFound is returned in strict mode when a query name has no
-	// loaded definition and the caller input does not look like raw SQL.
+	// ErrQueryNotFound is returned in strict mode for any input that is not
+	// a loaded query name, including raw SQL: strict mode is an allowlist.
 	ErrQueryNotFound = errors.New("squealx: query name not found in file loader")
 	// ErrDuplicateQuery is returned when two query blocks share one name.
 	ErrDuplicateQuery = errors.New("squealx: duplicate query name")
@@ -98,14 +98,17 @@ type loaderOptions struct {
 	extensions    []string
 	watchInterval time.Duration
 	onReload      []func(*ChangeSet)
+	onReloadError []func(error)
 	stmtCache     bool
 }
 
 // LoaderOption configures FileLoader construction.
 type LoaderOption func(*loaderOptions)
 
-// WithStrict makes the loader fail on unknown query names instead of passing
-// the caller string through as raw SQL. It also enforces connection keys.
+// WithStrict makes the loader a true allowlist: every execution entry point
+// accepts only loaded query names and rejects unknown names and raw SQL
+// alike with ErrQueryNotFound. Without it, unknown input passes through as
+// raw SQL. Connection keys (-- connection:) are enforced in both modes.
 func WithStrict() LoaderOption {
 	return func(o *loaderOptions) { o.strict = true }
 }
@@ -145,6 +148,18 @@ func WithOnReload(fn func(*ChangeSet)) LoaderOption {
 	return func(o *loaderOptions) {
 		if fn != nil {
 			o.onReload = append(o.onReload, fn)
+		}
+	}
+}
+
+// WithOnReloadError registers a callback invoked when Watch fails to
+// reload (parse error, missing file, ...). The previous registry stays in
+// effect; the same error is reported once until it changes or a reload
+// succeeds, so a broken file does not spam the callback every poll.
+func WithOnReloadError(fn func(error)) LoaderOption {
+	return func(o *loaderOptions) {
+		if fn != nil {
+			o.onReloadError = append(o.onReloadError, fn)
 		}
 	}
 }
@@ -201,6 +216,7 @@ type FileLoader struct {
 
 	cbMu             sync.Mutex
 	onReload         []func(*ChangeSet)
+	onReloadError    []func(error)
 	stmtMu           sync.RWMutex
 	stmtCache        map[stmtKey]*cachedStmt
 	stmtPrepareInit  sync.Once
@@ -237,31 +253,40 @@ func newFileLoader(dir, file string, opts []LoaderOption) *FileLoader {
 		cfg.extensions = []string{".sql"}
 	}
 	f := &FileLoader{
-		file:      file,
-		dir:       dir,
-		opts:      cfg,
-		queries:   make(map[string]*Query),
-		sources:   make(map[string]*sourceFile),
-		onReload:  cfg.onReload,
-		stmtCache: make(map[stmtKey]*cachedStmt),
+		file:          file,
+		dir:           dir,
+		opts:          cfg,
+		queries:       make(map[string]*Query),
+		sources:       make(map[string]*sourceFile),
+		onReload:      cfg.onReload,
+		onReloadError: cfg.onReloadError,
+		stmtCache:     make(map[stmtKey]*cachedStmt),
 	}
 	return f
 }
 
-// GetQuery returns the named query or nil when the name is unknown. A nil
-// result is not an error: callers may be passing raw SQL through.
+// GetQuery returns a copy of the named query, or nil when the name is
+// unknown. Mutating the copy never affects the registry or other callers.
 func (f *FileLoader) GetQuery(query string) *Query {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	return f.queries[query]
+	return cloneQuery(f.queries[query])
 }
 
-// Lookup returns the named query and whether it exists.
+// Lookup returns a copy of the named query and whether it exists.
 func (f *FileLoader) Lookup(name string) (*Query, bool) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	q, ok := f.queries[name]
-	return q, ok
+	return cloneQuery(q), ok
+}
+
+func cloneQuery(q *Query) *Query {
+	if q == nil {
+		return nil
+	}
+	copyOf := *q
+	return &copyOf
 }
 
 // MustGetQuery returns the named query and panics when the name is unknown.
@@ -307,7 +332,7 @@ func (f *FileLoader) Queries() map[string]*Query {
 	defer f.mu.RUnlock()
 	out := make(map[string]*Query, len(f.queries))
 	for name, q := range f.queries {
-		out[name] = q
+		out[name] = cloneQuery(q)
 	}
 	return out
 }
@@ -324,11 +349,15 @@ func (f *FileLoader) Sources() []string {
 	return paths
 }
 
-// Resolve returns the SQL text for a query name, or the input unchanged when
-// it is not a loaded name (raw SQL passthrough).
+// Resolve returns the SQL text for a query name. In non-strict mode an
+// unknown input is returned unchanged (raw SQL passthrough); in strict
+// mode it returns "" because only loaded names may execute.
 func (f *FileLoader) Resolve(sqlOrName string) string {
 	if q := f.GetQuery(sqlOrName); q != nil {
 		return q.Query
+	}
+	if f.opts.strict {
+		return ""
 	}
 	return sqlOrName
 }
@@ -344,6 +373,17 @@ func (f *FileLoader) OnReload(fn func(*ChangeSet)) {
 	f.onReload = append(f.onReload, fn)
 }
 
+// OnReloadError registers a callback invoked when Watch fails to reload.
+// See WithOnReloadError for the reporting policy.
+func (f *FileLoader) OnReloadError(fn func(error)) {
+	if fn == nil {
+		return
+	}
+	f.cbMu.Lock()
+	defer f.cbMu.Unlock()
+	f.onReloadError = append(f.onReloadError, fn)
+}
+
 // Reload re-reads the source files and swaps the registry atomically. File
 // contents are fingerprinted, so unchanged files keep their previously parsed
 // statements and only changed files are re-parsed. When any file fails to
@@ -354,8 +394,10 @@ func (f *FileLoader) Reload() (*ChangeSet, error) {
 
 // Watch polls the loader sources and reloads queries when files change on
 // disk, notifying OnReload callbacks for every non-empty change set. Reload
-// failures leave the current registry in place and are retried on the next
-// poll. Watch returns nil when ctx is cancelled.
+// failures leave the current registry in place, are retried on the next
+// poll, and are surfaced through OnReloadError callbacks (once per distinct
+// error until it changes or a reload succeeds). Watch returns nil when ctx
+// is cancelled.
 func (f *FileLoader) Watch(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -366,13 +408,22 @@ func (f *FileLoader) Watch(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	lastErr := ""
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
 			cs, err := f.reload(false)
-			if err != nil || cs.Empty() {
+			if err != nil {
+				if err.Error() != lastErr {
+					lastErr = err.Error()
+					f.notifyReloadError(err)
+				}
+				continue
+			}
+			lastErr = ""
+			if cs.Empty() {
 				continue
 			}
 			f.notifyReload(cs)
@@ -401,26 +452,52 @@ func (f *FileLoader) CloseStmts() error {
 
 // DriverName reports the driver name of the given database.
 func (f *FileLoader) DriverName(db *DB) string {
+	if db == nil {
+		return ""
+	}
 	return db.DriverName()
 }
 
-// Rebind rebinds the loaded query (or raw SQL) to the database bind type.
+// Rebind rebinds the loaded query (or, in non-strict mode, raw SQL) to the
+// database bind type. It returns "" when strict mode rejects the input or
+// the query's connection key does not match db; use BindNamed when the
+// error itself matters.
 func (f *FileLoader) Rebind(db *DB, sql string) string {
-	return db.Rebind(f.Resolve(sql))
+	if db == nil {
+		return ""
+	}
+	resolved, err := f.sqlFor(db, sql)
+	if err != nil {
+		return ""
+	}
+	return db.Rebind(resolved)
 }
 
-// BindNamed binds named parameters of the loaded query (or raw SQL).
+// BindNamed binds named parameters of the loaded query (or, in non-strict
+// mode, raw SQL), enforcing strict mode and connection keys.
 func (f *FileLoader) BindNamed(db *DB, sql string, args any) (string, []any, error) {
-	return db.BindNamed(f.Resolve(sql), args)
+	resolved, err := f.sqlFor(db, sql)
+	if err != nil {
+		return "", nil, err
+	}
+	return db.BindNamed(resolved, args)
 }
 
-// In expands slice arguments for the loaded query (or raw SQL).
+// In expands slice arguments for the loaded query (or, in non-strict mode,
+// raw SQL), enforcing strict mode and connection keys.
 func (f *FileLoader) In(db *DB, query string, args ...any) (string, []any, error) {
-	return db.In(f.Resolve(query), args...)
+	resolved, err := f.sqlFor(db, query)
+	if err != nil {
+		return "", nil, err
+	}
+	return db.In(resolved, args...)
 }
 
 // Driver returns the driver of the given database.
 func (f *FileLoader) Driver(db *DB) driver.Driver {
+	if db == nil {
+		return nil
+	}
 	return db.Driver()
 }
 
@@ -429,36 +506,72 @@ func (f *FileLoader) notifyReload(cs *ChangeSet) {
 	handlers := append([]func(*ChangeSet){}, f.onReload...)
 	f.cbMu.Unlock()
 	for _, fn := range handlers {
-		fn(cs)
+		func() {
+			defer func() { _ = recover() }()
+			fn(cs)
+		}()
+	}
+}
+
+func (f *FileLoader) notifyReloadError(err error) {
+	f.cbMu.Lock()
+	handlers := append([]func(error){}, f.onReloadError...)
+	f.cbMu.Unlock()
+	for _, fn := range handlers {
+		func() {
+			defer func() { _ = recover() }()
+			fn(err)
+		}()
 	}
 }
 
 // resolveQuery maps caller input onto a loaded query. It returns (nil, nil)
-// when the input should be treated as raw SQL.
+// when the input should be treated as raw SQL (non-strict mode only). In
+// strict mode every unknown input — a typo'd name or raw SQL alike — is
+// rejected: the loaded registry is the allowlist.
 func (f *FileLoader) resolveQuery(sqlOrName string) (*Query, error) {
 	if q := f.GetQuery(sqlOrName); q != nil {
 		return q, nil
 	}
-	if f.opts.strict && !looksLikeSQL(sqlOrName) {
+	if f.opts.strict {
+		if looksLikeSQL(sqlOrName) {
+			return nil, fmt.Errorf("%w: raw SQL is not allowed in strict mode: %q", ErrQueryNotFound, sqlOrName)
+		}
 		return nil, fmt.Errorf("%w: %q", ErrQueryNotFound, sqlOrName)
 	}
 	return nil, nil
 }
 
-// sqlFor resolves caller input to SQL text for the given database, applying
-// strict-mode checks for unknown names and connection keys.
-func (f *FileLoader) sqlFor(db *DB, sqlOrName string) (string, error) {
+// resolveForDB is resolveQuery plus the connection-key check, for entry
+// points that need the Query itself (prepared-statement caching).
+func (f *FileLoader) resolveForDB(db *DB, sqlOrName string) (*Query, error) {
+	if db == nil {
+		return nil, errors.New("squealx: nil database")
+	}
 	q, err := f.resolveQuery(sqlOrName)
+	if err != nil {
+		return nil, err
+	}
+	if err := connectionError(db, q); err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+// sqlFor resolves caller input to SQL text for the given database. Strict
+// mode rejects anything that is not a loaded name, and a query's
+// -- connection: key must match the database ID in both modes, at every
+// entry point.
+func (f *FileLoader) sqlFor(db *DB, sqlOrName string) (string, error) {
+	if db == nil {
+		return "", errors.New("squealx: nil database")
+	}
+	q, err := f.resolveForDB(db, sqlOrName)
 	if err != nil {
 		return "", err
 	}
 	if q == nil {
 		return sqlOrName, nil
-	}
-	if f.opts.strict {
-		if err := connectionError(db, q); err != nil {
-			return "", err
-		}
 	}
 	return q.Query, nil
 }
@@ -507,7 +620,11 @@ func (f *FileLoader) compileArgs(db *DB, query string, args []any) (string, []an
 	if len(args) != 1 || args[0] == nil || !IsNamedQuery(rendered) || !isNamedArg(args[0]) {
 		return rendered, args, nil
 	}
-	bound, params, err := bindNamedMapper(BindType(db.DriverName()), rendered, args[0], mapperFor(db))
+	// Named IN expansion parity with NamedQuery/NamedExec: a slice value
+	// for IN (:ids) expands to one placeholder per element (and an empty
+	// slice to an always-empty subquery) instead of binding as one value.
+	expanded, expandedArgs := prepareNamedInQuery(rendered, args[0])
+	bound, params, err := bindNamedMapper(BindType(db.DriverName()), expanded, expandedArgs, mapperFor(db))
 	if err != nil {
 		return "", nil, err
 	}
@@ -920,6 +1037,7 @@ func parseQueries(source, content string) (map[string]*Query, error) {
 		inHeader bool
 	)
 
+	var scan sqlScanState
 	flush := func() {
 		if !inBlock {
 			return
@@ -929,6 +1047,7 @@ func parseQueries(source, content string) (map[string]*Query, error) {
 			inHeader = false
 			name, conn = "", ""
 			docParts, body = nil, nil
+			scan = sqlScanState{}
 		}()
 		if name == "" {
 			errs = append(errs, &ParseError{Source: source, Line: start, Problem: "missing query name after -- sql-name:"})
@@ -957,12 +1076,16 @@ func parseQueries(source, content string) (map[string]*Query, error) {
 		}
 	}
 
+	// Marker lines are only recognized at the top level: a -- sql-end
+	// inside a multi-line string literal, dollar-quoted body, or block
+	// comment is query text, not a block boundary.
 	for i, raw := range lines {
 		lineNo := i + 1
 		line := strings.TrimSuffix(raw, "\r")
+		atTopLevel := scan.atTopLevel()
 
 		switch {
-		case sqlNameRE.MatchString(line):
+		case atTopLevel && sqlNameRE.MatchString(line):
 			if inBlock {
 				errs = append(errs, &ParseError{Source: source, Line: lineNo, Name: name, Problem: "missing -- sql-end before next -- sql-name:"})
 				flush()
@@ -972,7 +1095,7 @@ func parseQueries(source, content string) (map[string]*Query, error) {
 			start = lineNo
 			name = strings.TrimSpace(sqlNameRE.FindStringSubmatch(line)[1])
 			continue
-		case endRE.MatchString(line):
+		case atTopLevel && endRE.MatchString(line):
 			if !inBlock {
 				errs = append(errs, &ParseError{Source: source, Line: lineNo, Problem: "-- sql-end without a matching -- sql-name:"})
 				continue
@@ -984,8 +1107,9 @@ func parseQueries(source, content string) (map[string]*Query, error) {
 		if !inBlock {
 			continue
 		}
+		scan.scanLine(line)
 
-		if inHeader {
+		if inHeader && atTopLevel {
 			if m := docRE.FindStringSubmatch(line); m != nil {
 				docParts = append(docParts, m[1])
 				continue
@@ -1011,6 +1135,95 @@ func parseQueries(source, content string) (map[string]*Query, error) {
 		return nil, errors.Join(errs...)
 	}
 	return queries, nil
+}
+
+// sqlScanState tracks whether the parser is inside a multi-line string,
+// quoted identifier, dollar-quoted body, or block comment, so marker lines
+// inside them do not split query blocks.
+type sqlScanState struct {
+	quote      byte   // '\'', '"', or '`' while inside a quoted literal/identifier
+	blockDepth int    // nested /* */ depth
+	dollarTag  string // e.g. "$$" or "$body$" while inside a dollar-quoted body
+}
+
+func (st *sqlScanState) atTopLevel() bool {
+	return st.quote == 0 && st.blockDepth == 0 && st.dollarTag == ""
+}
+
+func (st *sqlScanState) scanLine(line string) {
+	for i := 0; i < len(line); {
+		if st.dollarTag != "" {
+			if strings.HasPrefix(line[i:], st.dollarTag) {
+				i += len(st.dollarTag)
+				st.dollarTag = ""
+				continue
+			}
+			i++
+			continue
+		}
+		if st.blockDepth > 0 {
+			if strings.HasPrefix(line[i:], "/*") {
+				st.blockDepth++
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(line[i:], "*/") {
+				st.blockDepth--
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if st.quote != 0 {
+			if line[i] == st.quote {
+				if i+1 < len(line) && line[i+1] == st.quote {
+					i += 2 // escaped quote by doubling
+					continue
+				}
+				st.quote = 0
+			}
+			i++
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line[i:], "--"):
+			return // line comment: rest of line is inert
+		case strings.HasPrefix(line[i:], "/*"):
+			st.blockDepth++
+			i += 2
+		case line[i] == '\'' || line[i] == '"' || line[i] == '`':
+			st.quote = line[i]
+			i++
+		case line[i] == '$':
+			if tag, ok := scanDollarTag(line[i:]); ok {
+				st.dollarTag = tag
+				i += len(tag)
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+}
+
+// scanDollarTag returns the opening $tag$ at the start of s, if any. A bare
+// $1 positional parameter is not a dollar quote.
+func scanDollarTag(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if c == '$' {
+			return s[:i+1], true
+		}
+		if !(c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || i > 1 && c >= '0' && c <= '9') {
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func (q *Query) location() string {

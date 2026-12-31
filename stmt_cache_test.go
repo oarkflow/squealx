@@ -32,8 +32,8 @@ func (stmtCacheTestConn) Begin() (driver.Tx, error) {
 
 type stmtCacheTestStmt struct{ driver *stmtCacheTestDriver }
 
-func (s stmtCacheTestStmt) Close() error  { s.driver.closes.Add(1); return nil }
-func (stmtCacheTestStmt) NumInput() int   { return -1 }
+func (s stmtCacheTestStmt) Close() error { s.driver.closes.Add(1); return nil }
+func (stmtCacheTestStmt) NumInput() int  { return -1 }
 func (stmtCacheTestStmt) Exec([]driver.Value) (driver.Result, error) {
 	return driver.RowsAffected(1), nil
 }

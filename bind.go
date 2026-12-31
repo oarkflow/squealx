@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/oarkflow/squealx/reflectx"
-	"github.com/oarkflow/squealx/sqltoken"
 )
 
 // Bindvar types supported by Rebind, BindMap and BindStruct.
@@ -29,25 +28,6 @@ var defaultBinds = map[int][]string{
 	AT:       {"sql-server", "sqlserver", "mssql", "ms-sql"},
 }
 
-var rebindConfigs = func() []sqltoken.Config {
-	configs := make([]sqltoken.Config, AT+1)
-	pg := sqltoken.PostgreSQLConfig()
-	pg.NoticeQuestionMark = true
-	pg.NoticeDollarNumber = false
-	configs[DOLLAR] = pg
-
-	ora := sqltoken.OracleConfig()
-	ora.NoticeColonWord = false
-	ora.NoticeQuestionMark = true
-	configs[NAMED] = ora
-
-	ssvr := sqltoken.SQLServerConfig()
-	ssvr.NoticeAtWord = false
-	ssvr.NoticeQuestionMark = true
-	configs[AT] = ssvr
-	return configs
-}()
-
 var binds sync.Map
 
 func init() {
@@ -56,7 +36,6 @@ func init() {
 			BindDriver(driver, bind)
 		}
 	}
-
 }
 
 // BindType returns the bindtype for a given database given a drivername.
@@ -73,25 +52,35 @@ func BindDriver(driverName string, bindType int) {
 	binds.Store(driverName, bindType)
 }
 
-// FIXME: this should be able to be tolerant of escaped ?'s in queries without
-// losing much speed, and should be to avoid confusion.
-
 // Rebind a query from the default bindtype (QUESTION) to the target bindtype.
+//
+// Only real bind markers are rewritten: '?' inside string literals, quoted
+// identifiers, comments and dollar-quoted bodies is preserved, as are the
+// PostgreSQL JSON operators ?|, ?&, @? and data ? 'key'. A doubled ?? is an
+// escaped literal question mark and collapses to a single ?.
 func Rebind(bindType int, query string) string {
 	switch bindType {
 	case QUESTION, UNKNOWN:
 		return query
 	}
-	config := rebindConfigs[bindType]
-	tokens := sqltoken.Tokenize(query, config)
-	rqb := make([]byte, 0, len(query)+10)
+	if !strings.Contains(query, "?") {
+		return query
+	}
+	// Fast path: no literals/comments/identifiers to skip, so a single
+	// byte scan suffices. The operator checks still apply.
+	if !strings.ContainsAny(query, "'\"`[#/$") && !strings.Contains(query, "--") {
+		return rebindScan(bindType, query, false)
+	}
+	return rebindScan(bindType, query, true)
+}
 
-	var j int
-	for _, token := range tokens {
-		if token.Type != sqltoken.QuestionMark {
-			rqb = append(rqb, ([]byte)(token.Text)...)
-			continue
-		}
+// rebindScan rewrites bind markers in one pass. In slow mode it skips
+// literals, quoted identifiers, comments and dollar-quoted bodies.
+func rebindScan(bindType int, query string, slow bool) string {
+	rqb := make([]byte, 0, len(query)+10)
+	j := 0
+	writeMarker := func() {
+		j++
 		switch bindType {
 		case DOLLAR:
 			rqb = append(rqb, '$')
@@ -100,8 +89,33 @@ func Rebind(bindType int, query string) string {
 		case AT:
 			rqb = append(rqb, '@', 'p')
 		}
-		j++
 		rqb = strconv.AppendInt(rqb, int64(j), 10)
+	}
+	for i := 0; i < len(query); {
+		if slow {
+			if end, ok := skipSQLText(query, i); ok {
+				rqb = append(rqb, query[i:end]...)
+				i = end
+				continue
+			}
+		}
+		if query[i] != '?' {
+			rqb = append(rqb, query[i])
+			i++
+			continue
+		}
+		if i+1 < len(query) && query[i+1] == '?' {
+			rqb = append(rqb, '?')
+			i += 2
+			continue
+		}
+		if !isBindQuestionMark(query, i) {
+			rqb = append(rqb, '?')
+			i++
+			continue
+		}
+		writeMarker()
+		i++
 	}
 	return string(rqb)
 }
@@ -113,15 +127,10 @@ func oldRebind(bindType int, query string) string {
 	case QUESTION, UNKNOWN:
 		return query
 	}
-
-	// Add space enough for 10 params before we have to allocate
 	rqb := make([]byte, 0, len(query)+10)
-
 	var i, j int
-
 	for i = strings.Index(query, "?"); i != -1; i = strings.Index(query, "?") {
 		rqb = append(rqb, query[:i]...)
-
 		switch bindType {
 		case DOLLAR:
 			rqb = append(rqb, '$')
@@ -130,25 +139,19 @@ func oldRebind(bindType int, query string) string {
 		case AT:
 			rqb = append(rqb, '@', 'p')
 		}
-
 		j++
 		rqb = strconv.AppendInt(rqb, int64(j), 10)
-
 		query = query[i+1:]
 	}
-
 	return string(append(rqb, query...))
 }
 
-// Experimental implementation of Rebind which uses a bytes.Buffer.  The code is
-// much simpler and should be more resistant to odd unicode, but it is twice as
-// slow.  Kept here for benchmarking purposes and to possibly replace Rebind if
-// problems arise with its somewhat naive handling of unicode.
+// Experimental implementation of Rebind which uses a bytes.Buffer. Kept for
+// benchmarking purposes.
 func rebindBuff(bindType int, query string) string {
 	if bindType != DOLLAR {
 		return query
 	}
-
 	b := make([]byte, 0, len(query))
 	rqb := bytes.NewBuffer(b)
 	j := 1
@@ -161,7 +164,6 @@ func rebindBuff(bindType int, query string) string {
 			rqb.WriteRune(r)
 		}
 	}
-
 	return rqb.String()
 }
 
@@ -169,30 +171,25 @@ func asSliceForIn(i any) (v reflect.Value, ok bool) {
 	if i == nil {
 		return reflect.Value{}, false
 	}
-
 	v = reflect.ValueOf(i)
 	t := reflectx.Deref(v.Type())
-
-	// Only expand slices
 	if t.Kind() != reflect.Slice {
 		return reflect.Value{}, false
 	}
-
 	// []byte is a driver.Value type so it should not be expanded
 	if t == reflect.TypeOf([]byte{}) {
 		return reflect.Value{}, false
-
 	}
-
 	return v, true
 }
 
 // In expands slice values in args, returning the modified query string
 // and a new arg list that can be executed by a database. The `query` should
 // use the `?` bindVar.  The return value uses the `?` bindVar.
+//
+// '?' inside literals/comments and PostgreSQL JSON operators (?|, ?&, @?,
+// data ? 'key') are not bind markers and consume no argument.
 func In(query string, args ...any) (string, []any, error) {
-	// argMeta stores reflect.Value and length for slices and
-	// the value itself for non-slice arguments
 	type argMeta struct {
 		v      reflect.Value
 		i      any
@@ -203,7 +200,6 @@ func In(query string, args ...any) (string, []any, error) {
 	var anySlices bool
 
 	var stackMeta [32]argMeta
-
 	var meta []argMeta
 	if len(args) <= len(stackMeta) {
 		meta = stackMeta[:len(args)]
@@ -219,14 +215,11 @@ func In(query string, args ...any) (string, []any, error) {
 				return "", nil, err
 			}
 		}
-
 		if v, ok := asSliceForIn(arg); ok {
 			meta[i].length = v.Len()
 			meta[i].v = v
-
 			anySlices = true
 			flatArgsCount += meta[i].length
-
 			if meta[i].length == 0 {
 				return "", nil, errors.New("empty slice passed to 'in' query")
 			}
@@ -236,8 +229,6 @@ func In(query string, args ...any) (string, []any, error) {
 		}
 	}
 
-	// don't do any parsing if there aren't any slices;  note that this means
-	// some errors that we might have caught below will not be returned.
 	if !anySlices {
 		return query, args, nil
 	}
@@ -290,6 +281,5 @@ func appendReflectSlice(args []any, v reflect.Value, vlen int) []any {
 			args = append(args, v.Index(si).Interface())
 		}
 	}
-
 	return args
 }

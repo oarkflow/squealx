@@ -47,8 +47,9 @@ func TestFileLoaderStrictMode(t *testing.T) {
 		t.Fatalf("err = %v, want ErrQueryNotFound", err)
 	}
 	var rows []map[string]any
-	if err := loader.Select(db, &rows, "SELECT 1 AS n"); err != nil {
-		t.Fatalf("raw SQL passthrough: %v", err)
+	// v0.1.0: strict mode is a true allowlist; raw SQL is rejected.
+	if err := loader.Select(db, &rows, "SELECT 1 AS n"); !errors.Is(err, squealx.ErrQueryNotFound) {
+		t.Fatalf("strict raw SQL: err = %v, want ErrQueryNotFound", err)
 	}
 	db.ID = "replica"
 	if err := loader.Select(db, &rows, "bound"); !errors.Is(err, squealx.ErrConnectionMismatch) {

@@ -27,8 +27,15 @@ The module is intended for services that still want to write SQL directly, but n
 ## Installation
 
 ```bash
-go get github.com/oarkflow/squealx
+go get github.com/oarkflow/squealx@v0.1.0
 ```
+
+Core and all published submodules are versioned in lockstep; pin the same
+version for every Squealx module you import (mixing v0.1.0 core with a
+v0.0.x driver is unsupported). Minimum Go versions are per module: core,
+`jsonbq`, `connection-lite`, `drivers/mysql`, and `drivers/cqlite` need
+Go 1.24; `drivers/postgres` needs Go 1.25; `drivers/sqlite`,
+`drivers/mssql`, and `connection` need Go 1.26.
 
 Database drivers are separate Go modules, so install only the driver your application uses. Importing its helper package registers the corresponding `database/sql` driver:
 
@@ -39,7 +46,7 @@ import "github.com/oarkflow/squealx/drivers/postgres"
 For example, install core and PostgreSQL support with:
 
 ```bash
-go get github.com/oarkflow/squealx github.com/oarkflow/squealx/drivers/postgres
+go get github.com/oarkflow/squealx@v0.1.0 github.com/oarkflow/squealx/drivers/postgres@v0.1.0
 ```
 
 Equivalent modules are available at `github.com/oarkflow/squealx/drivers/mysql`, `/drivers/sqlite`, `/drivers/cqlite`, and `/drivers/mssql`. PostgreSQL JSONB helpers are also an optional module: `go get github.com/oarkflow/squealx/jsonbq`. The optional `github.com/oarkflow/squealx/connection` module provides `FromConfig` and intentionally includes all supported drivers; applications that want a single driver should import its driver module directly instead. No Go build tags are required to consume any of these modules.
@@ -297,7 +304,7 @@ var typed []map[string]string
 err = db.Select(&typed, "SELECT username, email FROM users")
 ```
 
-Public scan helpers include `StructScan`, `MapScan`, `SliceScan`, `ScannAll`, and generic `ScanEach[T]`. Map scanning supports `map[string]any`, typed string-key maps, `[]map[string]any`, `[]any` containing row maps, and slices of typed maps or pointer maps.
+Public scan helpers include `StructScan`, `MapScan`, `SliceScan`, `ScannAll`, and generic `ScanEach[T]`. Scanning is strict about fit: a value that overflows or cannot convert to the destination type (for example 300 into `int8`, or 3.9 into an integer field) returns an error instead of silently truncating or zeroing. Map scanning supports `map[string]any`, typed string-key maps, `[]map[string]any`, `[]any` containing row maps, and slices of typed maps or pointer maps.
 
 ## Named Queries
 
@@ -707,7 +714,7 @@ Preloaded rows are attached to map results using lower-case relation keys, such 
 response := squealx.PaginateTyped[map[string]any](
     db,
     "SELECT * FROM charge_master",
-    squealx.Paging{Page: 1, Limit: 20, Sort: "charge_master_id", Dir: "desc"},
+    squealx.Paging{Page: 1, Limit: 20, OrderBy: []string{"charge_master_id desc"}},
 )
 
 items := response.Items
@@ -726,7 +733,11 @@ Pagination helpers include:
 - Repository `Paginate` and `PaginateRaw`.
 - JSONB query `Paginate`, `PaginateResponse`, and typed JSONB pagination helpers.
 
-`squealx.Paging` supports `Page`, `Limit`, `Sort`, and `Dir`.
+`squealx.Paging` supports `Page`, `Limit`, `OrderBy` (a `[]string` of
+validated `"column [asc|desc]"` entries), and `MaxPageLimit` (an
+application-set cap on `Limit`, never read from user input). Negative
+page/limit values return an error in the response instead of being
+silently normalized.
 
 ## SQL File Loader
 
@@ -759,7 +770,7 @@ err = loader.Select(db, &rows, "list-cpt", map[string]any{
 })
 ```
 
-The loader exposes the same style of query, exec, named, `IN`, prepare, and connection methods, resolving the SQL by query name before execution. A single map or struct argument binds `:field` placeholders on every verb (`Get`, `Select`, `Exec`, `Queryx`, and friends), and `{{ ... }}` template blocks are rendered before execution.
+The loader exposes the same style of query, exec, named, `IN`, prepare, and connection methods, resolving the SQL by query name before execution. A single map or struct argument binds `:field` placeholders on every verb (`Get`, `Select`, `Exec`, `Queryx`, and friends), and `{{ ... }}` template blocks are rendered before execution only when template rendering is explicitly enabled with `squealx.EnableTemplateRendering` (trusted, application-controlled template text only; see SQL Safety Notes).
 
 Loader query blocks store metadata:
 
@@ -826,6 +837,8 @@ db.UseOnError(func(ctx context.Context, err error, query string, args ...any) er
 
 Objects implementing `BeforeHook`, `AfterHook`, or `ErrorerHook` can be installed with `db.Use(...)`.
 
+Hooks run on the `DB`/`Tx` execution paths. Raw escape hatches do not run hook rewriting: statements from `Prepare`/`Preparex` executed outside the hooked paths, `Conn`/`Connx` raw connections, raw `Begin`/`Beginx` transactions used through `database/sql` directly, and `NamedStmt`. Do not route hook-dependent policy (such as resource scoping) through those surfaces unless the caller applies equivalent predicates itself. See SECURITY.md.
+
 ### Logger Hook
 
 The `hooks` package includes a ready-made logger hook:
@@ -886,7 +899,7 @@ Important resource-scoping knobs:
 - `SetAuditSink` and `SetBudgetSink` expose policy decisions.
 - `WithTrustedScopeBypass(ctx, reason)` allows explicit bypass when enabled and paired with the configured bypass token.
 
-See [RESOURCE_SCOPING.md](RESOURCE_SCOPING.md) and [RESOURCE_SCOPING_TEST_CASES.md](RESOURCE_SCOPING_TEST_CASES.md) for the full security model, predicate template rules, rollout guidance, and coverage cases.
+For fail-closed behavior use `SetStrictMode(true)` together with `SetRejectUnknownShapes(true)`; strict mode rejects shapes it cannot scope safely instead of passing them through. Scoping only applies to hooked execution paths — raw `Prepare`/`Conn`/`Begin`/`NamedStmt` surfaces bypass it (see Query Hooks above). See [RESOURCE_SCOPING.md](RESOURCE_SCOPING.md) and [RESOURCE_SCOPING_TEST_CASES.md](RESOURCE_SCOPING_TEST_CASES.md) for the full security model, predicate template rules, rollout guidance, and coverage cases.
 
 ## DB Resolver
 
@@ -906,7 +919,7 @@ err := resolver.Select(&users, "SELECT * FROM users")
 _, err = resolver.Exec("UPDATE users SET active = ? WHERE user_id = ?", false, 10)
 ```
 
-Resolvers support master, replica, read-only, write-only, default DB selection, load balancing, query file loading, hooks, prepared statements, transactions, and most `*squealx.DB` query helpers.
+Resolvers support master, replica, read-only, write-only, default DB selection, load balancing, query file loading, hooks, prepared statements, transactions, and most `*squealx.DB` query helpers. `RegisterReplica` adds the replica to the read set immediately. A default DB does not pin reads to itself: it is used only when it belongs to the operation's read/write candidate set, so replica load balancing still takes effect.
 
 Resolver features include:
 
@@ -1119,7 +1132,7 @@ Root-level helpers include:
 
 Squealx is designed around bound parameters, named parameters, and driver-aware rebinding. Keep user values in arguments rather than interpolating strings into SQL.
 
-`SanitizeQuery` is called internally by Squealx query helpers. It converts safe `@name` placeholders to `:name`, renders `{{ ... }}` templates when template data is supplied, and then calls `SafeQuery`.
+`SanitizeQuery` is called internally by Squealx query helpers. It converts safe `@name` placeholders to `:name` and then calls `SafeQuery`. It renders `{{ ... }}` templates only when template rendering has been explicitly enabled with `squealx.EnableTemplateRendering`; by default `{{ ... }}` in a query is not rendered and argument values are never interpolated into SQL text.
 
 `SafeQuery` is an optional regex-based tripwire. It is disabled by default because it can reject valid administrative SQL such as DDL. Enable it only when you want this extra heuristic check on top of bound parameters:
 
@@ -1146,9 +1159,11 @@ if err != nil {
 // query == "SELECT * FROM users WHERE email = :email AND active = :active"
 ```
 
-Template rendering is supported for trusted application templates. Keep user values in bind args, not in the template text:
+Template rendering is an explicit opt-in for trusted application templates. Enabling it interpolates template values into SQL text, so the template itself must be application-controlled and user values must stay in bind args:
 
 ```go
+squealx.EnableTemplateRendering = true
+
 query, err := squealx.SanitizeQuery(
     "SELECT * FROM {{ .Table }} WHERE id = :id",
     map[string]any{"Table": "authors", "id": 1},
@@ -1287,17 +1302,27 @@ The `examples/` directory includes small programs for:
 - Database resolver workflows.
 - Monitoring queries.
 
-The README tour and named `IN` examples use in-memory SQLite and run without a local database server. Most PostgreSQL, MySQL, and SQL Server examples expect local databases and DSNs to be adjusted before running.
+The README tour and named `IN` examples use in-memory SQLite and run without a local database server. Most PostgreSQL, MySQL, and SQL Server examples expect local databases and DSNs to be adjusted before running. See [examples/README.md](examples/README.md); `./examples/test.sh` builds every example and runs the self-contained ones.
 
 ## Testing
 
-Run the test suite with:
+Run the core test suite with:
 
 ```bash
-go test ./...
+GOWORK=off go test ./...
 ```
 
-Some examples are standalone programs and may require PostgreSQL, MySQL, SQLite, or SQL Server instances depending on the file.
+This repository contains 12 Go modules. The nine published modules (core,
+`drivers/*`, `jsonbq`, `connection`, `connection-lite`) pin each other at
+v0.1.0 with no `replace` directives; for local development `go.work` builds
+them against this checkout (note `GOFLAGS=-mod=mod` is incompatible with
+workspace mode — use `GOWORK=off` for consumer-style builds). `examples/`,
+`integration/`, and `benchmarks/` are unpublished and use replace
+directives to this tree. CI builds/vets/tests every module and runs the
+service-backed integration tests separately; releases are tagged in
+lockstep by `scripts/release.sh`. Some examples are standalone programs
+and may require PostgreSQL, MySQL, or SQL Server instances depending on
+the file.
 
 ## Project Layout
 
@@ -1319,9 +1344,18 @@ Some examples are standalone programs and may require PostgreSQL, MySQL, SQLite,
 ├── drivers/                     # independent Go modules, one per SQL driver
 ├── monitor/                     # PostgreSQL monitoring queries
 ├── connection/                  # optional all-driver Config helper module
-└── examples/                    # usage examples
+├── connection-lite/             # Config helper module without driver imports
+├── integration/                 # service-backed integration tests (unpublished)
+├── benchmarks/                  # comparison benchmarks (unpublished)
+├── scripts/release.sh           # lockstep release tagging
+├── go.work                      # local-dev workspace for published modules
+└── examples/                    # usage examples (unpublished module)
 ```
 
 ## License
 
-No license file is currently present in this repository. Add one before publishing or distributing the module.
+MIT — see [LICENSE](LICENSE). Portions are derived from sqlx/reflectx by
+jmoiron and from xstrings (Copyright 2015 Huan Du), both MIT-licensed; see
+the attribution section in LICENSE. Security reporting and safe-use
+requirements are in [SECURITY.md](SECURITY.md); release history and
+breaking changes are in [CHANGELOG.md](CHANGELOG.md).

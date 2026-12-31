@@ -26,24 +26,35 @@ type Config struct {
 }
 
 // PoolConfig converts the optional pool settings in Config. MaxLifetime and
-// MaxIdleTime are expressed in seconds. An all-zero pool configuration leaves
-// database/sql's defaults in effect when used by connection.FromConfig.
+// MaxIdleTime are expressed in seconds. Unset (zero) fields merge with
+// DefaultPoolConfig, so setting any single field never resets the others to
+// unlimited; an all-zero pool section yields the conservative defaults, the
+// same ones Open applies. Explicit opt-outs mirror PoolConfig's sentinels:
+// max_open_cons=-1 is unlimited, max_idle_cons=-1 retains no idle
+// connections, and a negative lifetime/idle time disables that age limit.
 func (config Config) PoolConfig() (PoolConfig, error) {
 	const maxDurationSeconds = int64(1<<63-1) / int64(time.Second)
-	if config.MaxLifetime < 0 || config.MaxIdleTime < 0 ||
-		config.MaxLifetime > maxDurationSeconds || config.MaxIdleTime > maxDurationSeconds {
+	if config.MaxLifetime > maxDurationSeconds || config.MaxIdleTime > maxDurationSeconds {
 		return PoolConfig{}, ErrInvalidPool
 	}
 	pool := PoolConfig{
-		MaxOpenConns:    config.MaxOpenCons,
-		MaxIdleConns:    config.MaxIdleCons,
-		ConnMaxLifetime: time.Duration(config.MaxLifetime) * time.Second,
-		ConnMaxIdleTime: time.Duration(config.MaxIdleTime) * time.Second,
+		MaxOpenConns: config.MaxOpenCons,
+		MaxIdleConns: config.MaxIdleCons,
+	}
+	if config.MaxLifetime < 0 {
+		pool.ConnMaxLifetime = PoolNoExpiry
+	} else {
+		pool.ConnMaxLifetime = time.Duration(config.MaxLifetime) * time.Second
+	}
+	if config.MaxIdleTime < 0 {
+		pool.ConnMaxIdleTime = PoolNoExpiry
+	} else {
+		pool.ConnMaxIdleTime = time.Duration(config.MaxIdleTime) * time.Second
 	}
 	if err := pool.Validate(); err != nil {
 		return PoolConfig{}, err
 	}
-	return pool, nil
+	return pool.Merged(), nil
 }
 
 var keysToRemove = []string{"name", "key", "host", "port", "driver", "username", "password", "database", "params", "max_lifetime", "max_idle_time", "max_open_cons", "max_idle_cons"}

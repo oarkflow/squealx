@@ -1,10 +1,10 @@
 module github.com/oarkflow/squealx/drivers/mysql
 
-go 1.26.0
+go 1.24
 
 require (
 	github.com/go-sql-driver/mysql v1.10.1
-	github.com/oarkflow/squealx v0.0.81
+	github.com/oarkflow/squealx v0.1.0
 )
 
 require (

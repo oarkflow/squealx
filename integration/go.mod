@@ -1,13 +1,13 @@
 module github.com/oarkflow/squealx/integration
 
-go 1.26.0
+go 1.26
 
 require (
 	github.com/go-sql-driver/mysql v1.10.1
-	github.com/oarkflow/squealx v0.0.81
-	github.com/oarkflow/squealx/drivers/mssql v0.0.81
-	github.com/oarkflow/squealx/drivers/mysql v0.0.81
-	github.com/oarkflow/squealx/drivers/postgres v0.0.81
+	github.com/oarkflow/squealx v0.1.0
+	github.com/oarkflow/squealx/drivers/mssql v0.1.0
+	github.com/oarkflow/squealx/drivers/mysql v0.1.0
+	github.com/oarkflow/squealx/drivers/postgres v0.1.0
 )
 
 require (
@@ -29,6 +29,12 @@ require (
 	golang.org/x/text v0.41.0 // indirect
 )
 
-// Picks up today's local changes (statement cache, CreateMany, WarmPool)
-// before they're published as a squealx release.
+// Integration tests are not a published module: always build against the
+// in-repository tree so they exercise local changes before release.
 replace github.com/oarkflow/squealx => ..
+
+replace github.com/oarkflow/squealx/drivers/mssql => ../drivers/mssql
+
+replace github.com/oarkflow/squealx/drivers/mysql => ../drivers/mysql
+
+replace github.com/oarkflow/squealx/drivers/postgres => ../drivers/postgres

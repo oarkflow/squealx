@@ -27,7 +27,7 @@ func (i *InsertQuery) Data(data any) *InsertQuery {
 	return i
 }
 
-// Returning adds RETURNING clause
+// Returning adds a RETURNING clause of plain/qualified identifiers or *.
 func (i *InsertQuery) Returning(cols ...string) *InsertQuery {
 	i.returning = cols
 	return i
@@ -54,12 +54,12 @@ func (i *InsertQuery) Build() (string, []any, error) {
 
 	// INSERT INTO
 	q.sql.WriteString("INSERT INTO ")
-	q.sql.WriteString(i.table)
+	q.writeTableRef(i.table)
 
 	dataArg := q.addArg(string(jsonData))
 	if i.encrypted != nil {
 		q.sql.WriteString(" (")
-		q.sql.WriteString(i.columnName)
+		q.writeColumn(i.columnName)
 		q.sql.WriteString(", ")
 		q.sql.WriteString(quoteIdentifier(i.encrypted.EncryptedColumn))
 		q.sql.WriteString(", ")
@@ -74,23 +74,16 @@ func (i *InsertQuery) Build() (string, []any, error) {
 		q.sql.WriteString(")")
 	} else {
 		q.sql.WriteString(" (")
-		q.sql.WriteString(i.columnName)
+		q.writeColumn(i.columnName)
 		q.sql.WriteString(") VALUES (")
 		q.sql.WriteString(dataArg)
 		q.sql.WriteString(")")
 	}
 
-	// RETURNING
-	if len(i.returning) > 0 {
-		q.sql.WriteString(" RETURNING ")
-		for idx, col := range i.returning {
-			if idx > 0 {
-				q.sql.WriteString(", ")
-			}
-			q.sql.WriteString(col)
-		}
+	q.writeReturning(i.returning)
+	if q.err != nil {
+		return "", nil, q.err
 	}
-
 	return q.String(), q.Args(), nil
 }
 
@@ -117,6 +110,9 @@ func (i *InsertQuery) ExecContext(ctx context.Context) (sql.Result, error) {
 	}
 	if i.tx != nil {
 		return i.tx.ExecContext(ctx, sql, args...)
+	}
+	if i.db == nil {
+		return nil, errors.New("jsonbq: nil database")
 	}
 	return i.db.ExecContext(ctx, sql, args...)
 }
@@ -145,6 +141,9 @@ func (i *InsertQuery) GetContext(ctx context.Context, dest any) error {
 	if i.tx != nil {
 		return i.tx.GetContext(ctx, dest, sql, args...)
 	}
+	if i.db == nil {
+		return errors.New("jsonbq: nil database")
+	}
 	return i.db.GetContext(ctx, dest, sql, args...)
 }
 
@@ -161,6 +160,9 @@ func (i *InsertQuery) QueryRowContext(ctx context.Context) sqlx.SQLRow {
 	}
 	if i.tx != nil {
 		return i.tx.QueryRowContext(ctx, sql, args...)
+	}
+	if i.db == nil {
+		return buildErrRow{err: errors.New("jsonbq: nil database")}
 	}
 	return i.db.QueryRowContext(ctx, sql, args...)
 }
@@ -224,17 +226,18 @@ func (b *BatchInsertQuery) Returning(cols ...string) *BatchInsertQuery {
 	return b
 }
 
-// Build generates SQL and args
+// Build generates SQL and args. An empty batch is an error, never a
+// silently empty statement.
 func (b *BatchInsertQuery) Build() (string, []any, error) {
 	if len(b.dataSlice) == 0 {
-		return "", nil, nil
+		return "", nil, errors.New("jsonbq: batch insert requires at least one row")
 	}
 
 	q := &Query{}
 	q.sql.WriteString("INSERT INTO ")
-	q.sql.WriteString(b.table)
+	q.writeTableRef(b.table)
 	q.sql.WriteString(" (")
-	q.sql.WriteString(b.columnName)
+	q.writeColumn(b.columnName)
 	if b.encrypted != nil {
 		q.sql.WriteString(", ")
 		q.sql.WriteString(quoteIdentifier(b.encrypted.EncryptedColumn))
@@ -274,17 +277,10 @@ func (b *BatchInsertQuery) Build() (string, []any, error) {
 		q.sql.WriteString(")")
 	}
 
-	// RETURNING
-	if len(b.returning) > 0 {
-		q.sql.WriteString(" RETURNING ")
-		for idx, col := range b.returning {
-			if idx > 0 {
-				q.sql.WriteString(", ")
-			}
-			q.sql.WriteString(col)
-		}
+	q.writeReturning(b.returning)
+	if q.err != nil {
+		return "", nil, q.err
 	}
-
 	return q.String(), q.Args(), nil
 }
 
@@ -312,6 +308,9 @@ func (b *BatchInsertQuery) ExecContext(ctx context.Context) (sql.Result, error) 
 	if b.tx != nil {
 		return b.tx.ExecContext(ctx, sql, args...)
 	}
+	if b.db == nil {
+		return nil, errors.New("jsonbq: nil database")
+	}
 	return b.db.ExecContext(ctx, sql, args...)
 }
 
@@ -338,6 +337,9 @@ func (b *BatchInsertQuery) SelectContext(ctx context.Context, dest any) error {
 	}
 	if b.tx != nil {
 		return b.tx.SelectContext(ctx, dest, sql, args...)
+	}
+	if b.db == nil {
+		return errors.New("jsonbq: nil database")
 	}
 	return b.db.SelectContext(ctx, dest, sql, args...)
 }

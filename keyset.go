@@ -166,7 +166,7 @@ func keysetJSONStringSize(value string) int {
 		} else {
 			r, width := utf8.DecodeRuneInString(value[i:])
 			if r == utf8.RuneError && width == 1 {
-				added = 3 // encoding/json replaces invalid UTF-8 with U+FFFD
+				added = 6 // encoding/json replaces each invalid UTF-8 byte with \ufffd
 				i++
 			} else {
 				if r == '\u2028' || r == '\u2029' {

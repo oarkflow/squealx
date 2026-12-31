@@ -143,7 +143,7 @@ func TestWriteMapCursorJSONLines(t *testing.T) {
 	var buf bytes.Buffer
 	n, err := squealx.WriteMapCursorJSONLines(context.Background(), &buf, c)
 	want := "{\"data\":\"hi\",\"id\":1,\"name\":\"Alice\",\"score\":1.5}\n" +
-		"{\"data\":\"��\",\"id\":2,\"name\":null,\"score\":null}\n" +
+		"{\"data\":\"\\ufffd\\ufffd\",\"id\":2,\"name\":null,\"score\":null}\n" + // invalid UTF-8 -> \ufffd, matching encoding/json
 		"{\"data\":null,\"id\":3,\"name\":\"a,\\\"b\\\"\",\"score\":2}\n"
 	if err != nil || n != 3 || buf.String() != want {
 		t.Fatalf("n=%d err=%v out=%q", n, err, buf.String())

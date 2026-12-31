@@ -57,6 +57,14 @@ type QueryParams struct {
 	Fields []string `json:"fields"`
 	Except []string `json:"except"`
 
+	// IncludeZero names struct columns an Update must write even when the
+	// field holds its zero value (age = 0, name = '', active = false).
+	// Without it, struct updates use DirtyFields semantics and zero fields
+	// mean "not set". Map updates and Create already carry zero values as
+	// written; see CreateFields/UpdateFields and the db tag options
+	// omitempty/includezero.
+	IncludeZero []string `json:"include_zero"`
+
 	// Join and Having are allowlist keys by default. Put trusted SQL fragments
 	// in AllowedJoins/AllowedHaving and pass only their keys in request-facing code.
 	Join   []string `json:"join"`

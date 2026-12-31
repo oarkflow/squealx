@@ -135,12 +135,14 @@ func NamedQueryCursorConfig[T any](ctx context.Context, db *DB, config CursorCon
 		ctx = context.Background()
 	}
 	if config.FetchSize > 0 && isPostgresDriver(db.driverName) {
-		bound, params, err := bindNamedMapper(BindType(db.driverName), query, arg, mapperFor(db))
-		if err != nil {
-			return nil, err
-		}
-		raw, err := openPostgresFetchCursorRows(ctx, db, bound, params, config.FetchSize)
-		rows, err := wrapRows(raw, err, db.Mapper, db.unsafe)
+		// Route through executeNamed so sanitize, before/after/error hooks
+		// (including resource scoping) and named-IN expansion apply exactly
+		// as on the non-fetch path; only the transport differs.
+		rows, err := executeNamed(ctx, db, db.driverName, db.Mapper, query, arg,
+			func(ctx context.Context, bound string, params []any) (*Rows, error) {
+				raw, err := openPostgresFetchCursorRows(ctx, db, bound, params, config.FetchSize)
+				return wrapRows(raw, err, db.Mapper, db.unsafe)
+			})
 		return openCursorConfig[T](rows, err, config)
 	}
 	rows, err := db.NamedQueryContext(ctx, query, arg)
@@ -345,7 +347,10 @@ func (c *Cursor[T]) materializeMap() error {
 	c.valueValue.Clear()
 	valueType := c.baseType.Elem()
 	for i, column := range c.columns {
-		raw := mapScanRawValue(c.rawValues[i], columnTypeName(c.colTypes, i), valueType)
+		raw, err := mapScanRawValue(c.rawValues[i], columnTypeName(c.colTypes, i), valueType)
+		if err != nil {
+			return fmt.Errorf("column %q: %w", column, err)
+		}
 		value, err := convertMapValue(raw, valueType)
 		if err != nil {
 			return fmt.Errorf("column %q: %w", column, err)

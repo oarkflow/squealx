@@ -191,3 +191,65 @@ func DriverNameFromContext(ctx context.Context) (string, bool) {
 	}
 	return driverName, true
 }
+
+// runBeforeHooks runs the Before chain. If a Before hook denies the query
+// (returns an error, including a recovered panic), the error hooks are
+// invoked with the context/query/args as they stood at the denial, and the
+// possibly transformed error is returned.
+//
+// This compensation is required for hook accounting to stay balanced: hooks
+// such as metrics increment in-flight state in Before and decrement it in
+// After/OnError. If a later Before hook denies a query and neither After nor
+// OnError runs, that state leaks for the life of the process. Error hooks
+// must therefore tolerate being called for a query whose own Before never
+// ran (an earlier hook denied it); the bundled metrics hook does.
+//
+// Integrator note: DB.handleBeforeHooks and Tx.handleBeforeHooks (sqlx.go)
+// should delegate here instead of open-coding the loop, e.g.
+//
+//	func (db *DB) handleBeforeHooks(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
+//		return db.hooks.snapshot().runBeforeHooks(ctx, query, args...)
+//	}
+//
+//	func (tx *Tx) handleBeforeHooks(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
+//		return runBeforeHookList(tx.beforeHooks, tx.onError, ctx, query, args...)
+//	}
+//
+// Callers must not invoke the error hooks again for a Before denial: they
+// have already run exactly once here.
+func (r *hookRegistry) runBeforeHooks(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
+	if r == nil {
+		return ctx, query, args, nil
+	}
+	return runBeforeHookList(r.before, r.onErr, ctx, query, args...)
+}
+
+func runBeforeHookList(before []Hook, onErr []ErrorHook, ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
+	var err error
+	for _, hook := range before {
+		nextCtx, nextQuery, nextArgs, hookErr := invokeHook("before", hook, ctx, query, args...)
+		if nextCtx != nil {
+			ctx = nextCtx
+		}
+		if hookErr == nil {
+			query, args = nextQuery, nextArgs
+			continue
+		}
+		// Denial: keep the last good query/args unless the denying hook
+		// returned replacements, then compensate via the error hooks.
+		if nextQuery != "" {
+			query = nextQuery
+		}
+		if nextArgs != nil {
+			args = nextArgs
+		}
+		err = hookErr
+		for _, errHook := range onErr {
+			if next := invokeErrorHook(errHook, ctx, err, query, args...); next != nil {
+				err = next
+			}
+		}
+		return ctx, query, args, err
+	}
+	return ctx, query, args, nil
+}

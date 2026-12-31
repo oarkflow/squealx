@@ -150,7 +150,7 @@ func TestUpdateBuildEncryptedMultipleNestedFields(t *testing.T) {
 			},
 		},
 	}
-	u.Set(
+	u.AllowAll().Set(
 		Set("email").To("john.carter@demo.test"),
 		Set("profile", "contact", "email").To("john.contact@demo.test"),
 		Set("profile", "contact", "phone").To("+1-555-1111"),

@@ -207,8 +207,8 @@ func tenantSoftDeleteRule(table string) hooks.ScopeRule {
 // tenantUserRule scopes to tenant + a named user-id column.
 func tenantUserRule(table, userCol string) hooks.ScopeRule {
 	return hooks.ScopeRule{
-		Table:     table,
-		Predicate: fmt.Sprintf("({{alias}}.tenant_id = {{param}} AND {{alias}}.%s = {{param}})", userCol),
+		Table:       table,
+		Predicate:   fmt.Sprintf("({{alias}}.tenant_id = {{param}} AND {{alias}}.%s = {{param}})", userCol),
 		ResolveArgs: tenantUser,
 	}
 }
@@ -216,8 +216,8 @@ func tenantUserRule(table, userCol string) hooks.ScopeRule {
 // userColRule scopes using only a named user-id column (no tenant_id column on table).
 func userColRule(table, userCol string) hooks.ScopeRule {
 	return hooks.ScopeRule{
-		Table:     table,
-		Predicate: fmt.Sprintf("{{alias}}.%s = {{param}}", userCol),
+		Table:       table,
+		Predicate:   fmt.Sprintf("{{alias}}.%s = {{param}}", userCol),
 		ResolveArgs: userOnly,
 	}
 }

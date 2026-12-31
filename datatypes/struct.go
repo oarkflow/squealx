@@ -3,68 +3,64 @@ package datatypes
 import (
 	"database/sql/driver"
 	"encoding/json"
-	"fmt"
 )
 
-// Struct[T] represents a struct of any type T that can be marshaled/unmarshaled
-// to/from a database using JSON encoding.
+// Struct[T] represents a value of type T stored as JSON. NULL handling:
+// scanning NULL zeroes Data; Struct itself cannot distinguish NULL from a
+// zero value on the way out (Value always marshals Data) — use
+// NullStruct[T] when NULL must round-trip.
 type Struct[T any] struct {
 	Data T
 }
 
-// Scan implements the sql.Scanner interface, unmarshaling JSON data from the database
-// into the struct.
+// Scan implements sql.Scanner, unmarshaling JSON data ([]byte or string, or
+// an already-decoded value that JSON-marshals to T) into Data. A nil source
+// (NULL) zeroes Data. On error Data is zero.
 func (s *Struct[T]) Scan(val any) error {
-	switch val := val.(type) {
-	case []byte:
-		return json.Unmarshal(val, &s.Data)
-	case string:
-		return json.Unmarshal([]byte(val), &s.Data)
-	case nil:
-		var zero T
-		s.Data = zero
+	var zero T
+	s.Data = zero
+	if val == nil {
 		return nil
-	default:
-		return json.Unmarshal([]byte(fmt.Sprintf("%v", val)), &s.Data)
 	}
+	if err := decodeJSONScan(val, &s.Data); err != nil {
+		s.Data = zero
+		return err
+	}
+	return nil
 }
 
-// Value implements the driver.Valuer interface, marshaling the struct to JSON
-// for storage in the database.
-func (s *Struct[T]) Value() (driver.Value, error) {
+// Value implements driver.Valuer, marshaling Data to JSON.
+func (s Struct[T]) Value() (driver.Value, error) {
 	return json.Marshal(s.Data)
 }
 
-// NullStruct[T] represents a Struct that may be null.
-// NullStruct[T] implements the scanner interface so
-// it can be used as a scan destination, similar to NullString.
+// NullStruct[T] represents a Struct that may be null. Valid is true only
+// after a successful scan of a non-NULL value; scanning NULL or a failed
+// scan zeroes Data and clears Valid.
 type NullStruct[T any] struct {
 	Data  T
 	Valid bool // Valid is true if Struct is not NULL
 }
 
-// Scan implements the sql.Scanner interface, unmarshaling JSON data from the database
-// into the struct, handling null values.
+// Scan implements sql.Scanner, unmarshaling JSON data into Data and
+// handling NULL as Valid=false with zero Data.
 func (s *NullStruct[T]) Scan(val any) error {
-	if s.Valid = (val != nil); !s.Valid {
-		var zero T
-		s.Data = zero
+	var zero T
+	s.Data, s.Valid = zero, false
+	if val == nil {
 		return nil
 	}
-
-	switch val := val.(type) {
-	case []byte:
-		return json.Unmarshal(val, &s.Data)
-	case string:
-		return json.Unmarshal([]byte(val), &s.Data)
-	default:
-		return json.Unmarshal([]byte(fmt.Sprintf("%v", val)), &s.Data)
+	if err := decodeJSONScan(val, &s.Data); err != nil {
+		s.Data = zero
+		return err
 	}
+	s.Valid = true
+	return nil
 }
 
-// Value implements the driver.Valuer interface, marshaling the struct to JSON
-// for storage in the database, returning nil if not valid.
-func (s *NullStruct[T]) Value() (driver.Value, error) {
+// Value implements driver.Valuer, marshaling Data to JSON, or returning
+// nil (SQL NULL) if not Valid.
+func (s NullStruct[T]) Value() (driver.Value, error) {
 	if !s.Valid {
 		return nil, nil
 	}

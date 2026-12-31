@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -389,14 +390,9 @@ func (db *DB) GetDBName() (string, error) {
 }
 
 func (db *DB) handleBeforeHooks(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
-	var err error
-	for _, hook := range db.hooks.snapshot().before {
-		ctx, query, args, err = invokeHook("before", hook, ctx, query, args...)
-		if err != nil {
-			return ctx, query, args, err
-		}
-	}
-	return ctx, query, args, nil
+	// runBeforeHooks compensates a Before denial by invoking error hooks
+	// exactly once, keeping metrics in-flight accounting balanced.
+	return db.hooks.snapshot().runBeforeHooks(ctx, query, args...)
 }
 
 func (db *DB) handleAfterHooks(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
@@ -603,74 +599,55 @@ func (db *DB) Unsafe() *DB {
 	}
 }
 
-// BindNamed binds a query using the DB driver's bindvar type.
+// BindNamed binds a query using the DB driver's bindvar type, expanding
+// slice-valued IN placeholders as NamedExec/NamedQuery do.
 func (db *DB) BindNamed(query string, arg any) (string, []any, error) {
-	return bindNamedMapper(BindType(db.driverName), query, arg, db.Mapper)
+	return bindNamedQuery(BindType(db.driverName), query, arg, db.Mapper)
 }
 
-// NamedQuery using this DB.
-// Any named placeholder parameters are replaced with fields from arg.
+// NamedQuery using this DB. Before-hooks run once at the named stage; see
+// the hook contract in named.go.
 func (db *DB) NamedQuery(query string, arg any) (*Rows, error) {
-	query, err := SanitizeQuery(query, arg)
-	if err != nil {
-		return nil, err
-	}
-	return NamedQuery(db, query, arg)
+	return executeNamed(context.Background(), db, db.driverName, db.Mapper, query, arg,
+		func(ctx context.Context, q string, args []any) (*Rows, error) {
+			rows, err := db.cachedQuery(ctx, q, args)
+			return wrapRows(rows, err, db.Mapper, db.unsafe)
+		})
 }
 
 // NamedSelect using this DB.
-// Any named placeholder parameters are replaced with fields from arg.
 func (db *DB) NamedSelect(dest any, query string, arg any) error {
-	query, err := SanitizeQuery(query, arg)
+	sanitized, err := SanitizeQuery(query, arg)
 	if err != nil {
 		return err
 	}
-	if !IsNamedQuery(query) {
-		return db.Select(dest, query, arg)
+	if !IsNamedQuery(sanitized) {
+		return db.Select(dest, sanitized, arg)
 	}
-	rows, err := NamedQuery(db, query, arg)
+	rows, err := db.namedQuerySanitized(context.Background(), sanitized, arg, true)
 	if err != nil {
 		return err
 	}
 	return scanAllAndClose(rows, dest, false)
 }
 
-// NamedExec using this DB.
-// Any named placeholder parameters are replaced with fields from arg.
+// NamedExec using this DB. Before-hooks run once at the named stage; see
+// the hook contract in named.go.
 func (db *DB) NamedExec(query string, arg any) (sql.Result, error) {
-	query, err := SanitizeQuery(query, arg)
-	if err != nil {
-		return nil, err
-	}
-	fn := func(query string, args []any) (sql.Result, error) {
-		if len(args) == 0 {
-			return NamedExec(db, query, arg)
-		}
-		return NamedExec(db, query, args[0])
-	}
-	return handleTwo(fn, db, context.Background(), query, arg)
+	return executeNamed(context.Background(), db, db.driverName, db.Mapper, query, arg,
+		func(ctx context.Context, q string, args []any) (sql.Result, error) {
+			return db.cachedExec(ctx, q, args)
+		})
 }
 
+// NamedGet using this DB.
 func (db *DB) NamedGet(dest any, query string, arg any) error {
-	query, err := SanitizeQuery(query, arg)
+	rows, err := db.NamedQuery(query, arg)
 	if err != nil {
 		return err
 	}
-	if inMatches(query) {
-		query, arg = prepareNamedInQuery(query, arg)
-		q, p, err := bindNamedMapper(BindType(db.DriverName()), query, arg, mapperFor(db))
-		if err != nil {
-			return err
-		}
-		r := db.QueryRowx(q, p...)
-		return r.scanAny(dest, false)
-	}
-	q, p, err := bindNamedMapper(BindType(db.DriverName()), query, arg, mapperFor(db))
-	if err != nil {
-		return err
-	}
-	r := db.QueryRowx(q, p...)
-	return r.scanAny(dest, false)
+	row := &Row{rows: rows, unsafe: db.unsafe, Mapper: db.Mapper}
+	return row.scanAny(dest, false)
 }
 
 // Select using this DB.
@@ -1196,33 +1173,45 @@ func (db *DB) QueryRowx(query string, args ...any) *Row {
 	return row
 }
 
-// MustExec (panic) runs MustExec using this database.
+// MustExec (panic) runs MustExec using this database. It panics on any
+// error, including sanitize and hook errors.
 // Any placeholder parameters are replaced with supplied args.
 func (db *DB) MustExec(query string, args ...any) sql.Result {
 	query, err := SanitizeQuery(query, args...)
 	if err != nil {
-		return nil
+		panic(err)
 	}
 	fn := func(query string, args []any) (sql.Result, error) {
-		return MustExec(db, query, args...), nil
+		return db.cachedExec(context.Background(), query, args)
 	}
-	row, _ := handleTwo(fn, db, context.Background(), query, args...)
-	return row
+	res, err := handleTwo(fn, db, context.Background(), query, args...)
+	if err != nil {
+		panic(err)
+	}
+	return res
 }
 
-// MustInExec (panic) runs MustExec using this database for in.
+// MustInExec (panic) runs MustExec using this database for in. It panics on
+// any error, including sanitize, expansion and hook errors.
 // Any placeholder parameters are replaced with supplied args.
 func (db *DB) MustInExec(query string, args ...any) sql.Result {
 	query, err := SanitizeQuery(query, args...)
 	if err != nil {
-		return nil
+		panic(err)
 	}
+	expanded, params, err := In(query, args...)
+	if err != nil {
+		panic(err)
+	}
+	expanded = db.Rebind(expanded)
 	fn := func(query string, args []any) (sql.Result, error) {
-		return MustInExec(db, query, args...), nil
+		return db.cachedExec(context.Background(), query, args)
 	}
-	row, _ := handleTwo(fn, db, context.Background(), query, args...)
-	return row
-
+	res, err := handleTwo(fn, db, context.Background(), expanded, params...)
+	if err != nil {
+		panic(err)
+	}
+	return res
 }
 
 // Preparex returns an sqlx.Stmt instead of a sql.Stmt
@@ -1279,14 +1268,7 @@ func (tx *Tx) baseContext() context.Context {
 }
 
 func (tx *Tx) handleBeforeHooks(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
-	var err error
-	for _, hook := range tx.beforeHooks {
-		ctx, query, args, err = invokeHook("before", hook, ctx, query, args...)
-		if err != nil {
-			return ctx, query, args, err
-		}
-	}
-	return ctx, query, args, nil
+	return runBeforeHookList(tx.beforeHooks, tx.onError, ctx, query, args...)
 }
 
 func (tx *Tx) handleAfterHooks(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
@@ -1376,58 +1358,64 @@ func (tx *Tx) Exec(query string, args ...any) (sql.Result, error) {
 	return handleTwoTx(fn, tx, tx.baseContext(), query, args...)
 }
 
-// BindNamed binds a query within a transaction's bindvar type.
+// BindNamed binds a query within a transaction's bindvar type, expanding
+// slice-valued IN placeholders as NamedExec/NamedQuery do.
 func (tx *Tx) BindNamed(query string, arg any) (string, []any, error) {
-	return bindNamedMapper(BindType(tx.driverName), query, arg, tx.Mapper)
+	return bindNamedQuery(BindType(tx.driverName), query, arg, tx.Mapper)
 }
 
-// NamedQuery within a transaction.
-// Any named placeholder parameters are replaced with fields from arg.
+// NamedQuery within a transaction. Before-hooks run once at the named
+// stage; see the hook contract in named.go.
 func (tx *Tx) NamedQuery(query string, arg any) (*Rows, error) {
-	return NamedQuery(tx, query, arg)
+	return executeNamed(tx.baseContext(), tx, tx.driverName, tx.Mapper, query, arg,
+		func(ctx context.Context, q string, args []any) (*Rows, error) {
+			rows, err := tx.SQLTx.QueryContext(ctx, q, args...)
+			return wrapRows(rows, err, tx.Mapper, tx.unsafe)
+		})
 }
 
 // NamedGet within a transaction.
-// Any named placeholder parameters are replaced with fields from arg.
 func (tx *Tx) NamedGet(dest any, query string, arg any) error {
-	if inMatches(query) {
-		query, arg = prepareNamedInQuery(query, arg)
-		q, p, err := bindNamedMapper(BindType(tx.DriverName()), query, arg, mapperFor(tx))
-		if err != nil {
-			return err
-		}
-		r := tx.QueryRowx(q, p...)
-		return r.scanAny(dest, false)
-	}
-	q, p, err := bindNamedMapper(BindType(tx.DriverName()), query, arg, mapperFor(tx))
+	rows, err := tx.NamedQuery(query, arg)
 	if err != nil {
 		return err
 	}
-	r := tx.QueryRowx(q, p...)
-	return r.scanAny(dest, false)
+	row := &Row{rows: rows, unsafe: tx.unsafe, Mapper: tx.Mapper}
+	return row.scanAny(dest, false)
 }
 
 func (tx *Tx) NamedSelect(dest any, query string, arg any) error {
-	if !IsNamedQuery(query) {
-		return tx.Select(dest, query, arg)
+	sanitized, err := SanitizeQuery(query, arg)
+	if err != nil {
+		return err
 	}
-	rows, err := NamedQuery(tx, query, arg)
+	if !IsNamedQuery(sanitized) {
+		return tx.Select(dest, sanitized, arg)
+	}
+	rows, err := tx.namedQuerySanitized(tx.baseContext(), sanitized, arg, true)
 	if err != nil {
 		return err
 	}
 	return scanAllAndClose(rows, dest, false)
 }
 
-// NamedExec a named query within a transaction.
-// Any named placeholder parameters are replaced with fields from arg.
+// NamedExec a named query within a transaction. Before-hooks run once at
+// the named stage; see the hook contract in named.go.
 func (tx *Tx) NamedExec(query string, arg any) (sql.Result, error) {
-	return NamedExec(tx, query, arg)
+	return executeNamed(tx.baseContext(), tx, tx.driverName, tx.Mapper, query, arg,
+		func(ctx context.Context, q string, args []any) (sql.Result, error) {
+			return tx.SQLTx.ExecContext(ctx, q, args...)
+		})
 }
 
 // In expands slice values in args, returning the modified query string
 // and a new arg list that can be executed by a database. The `query` should
 // use the `?` bindVar.  The return value uses had rebinded bindvar type.
 func (tx *Tx) In(query string, args ...any) (string, []any, error) {
+	query, err := SanitizeQuery(query, args...)
+	if err != nil {
+		return "", nil, err
+	}
 	q, params, err := In(query, args...)
 	if err != nil {
 		return "", nil, err
@@ -1474,6 +1462,9 @@ func (tx *Tx) Queryx(query string, args ...any) (*Rows, error) {
 // Any placeholder parameters are replaced with supplied args.
 func (tx *Tx) QueryRowx(query string, args ...any) *Row {
 	row, _ := tx.QueryRow(query, args...).(*Row)
+	if row == nil {
+		return &Row{err: errors.New("squealx: transaction query row returned no row wrapper"), unsafe: tx.unsafe, Mapper: tx.Mapper}
+	}
 	return row
 }
 
@@ -2158,11 +2149,25 @@ func structOnlyError(t reflect.Type) error {
 	return fmt.Errorf("expected a struct, but struct %s has no exported fields", t.Name())
 }
 
-// ScannAll scans every row in rows into dest, which must be a pointer to a
+// ScanAll scans every row in rows into dest, which must be a pointer to a
 // slice. It never observes context cancellation mid-scan; use
-// ScannAllContext for that.
+// ScanAllContext for that.
+func ScanAll(rows Rowsi, dest any, structOnly bool) error {
+	return ScanAllContext(context.Background(), rows, dest, structOnly)
+}
+
+// ScanAllContext is ScanAll, but returns ctx's error as soon as it's
+// detected (checked periodically, not every row) instead of always draining
+// the full result set.
+func ScanAllContext(ctx context.Context, rows Rowsi, dest any, structOnly bool) error {
+	return ScannAllContext(ctx, rows, dest, structOnly)
+}
+
+// ScannAll is the original misspelled name of ScanAll.
+//
+// Deprecated: use ScanAll.
 func ScannAll(rows Rowsi, dest any, structOnly bool) error {
-	return ScannAllContext(context.Background(), rows, dest, structOnly)
+	return ScanAll(rows, dest, structOnly)
 }
 
 // scanCtxCheckInterval bounds how often ScannAllContext checks ctx.Err()
@@ -2171,9 +2176,10 @@ func ScannAll(rows Rowsi, dest any, structOnly bool) error {
 // that's already fast doesn't need fine-grained cancellation.
 const scanCtxCheckInterval = 256
 
-// ScannAllContext is ScannAll, but returns ctx's error as soon as it's
-// detected (checked periodically, not every row) instead of always draining
-// the full result set — useful for canceling a very large eager Select.
+// ScannAllContext is the original misspelled name of ScanAllContext; it
+// holds the shared implementation.
+//
+// Deprecated: use ScanAllContext.
 func ScannAllContext(ctx context.Context, rows Rowsi, dest any, structOnly bool) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2608,35 +2614,33 @@ func parseDatetime(value string) (time.Time, error) {
 	return time.Time{}, firstErr
 }
 
-// bytesToAny converts raw driver bytes to a typed value. On a parse failure
-// the original string is returned rather than a zero value.
-func bytesToAny(t any, colType string) any {
-	out, err := bytesToAnyErr(t, colType)
-	if err != nil {
-		if b, ok := t.([]byte); ok {
-			return string(b)
-		}
-		return t
-	}
-	return out
-}
-
 // bytesToAnyErr converts raw driver bytes to a typed value, returning an error
-// when the textual value cannot be parsed as the column type.
+// when the textual value cannot be parsed as the column type. TINYINT is
+// numeric (only TINYINT(1) is conventionally boolean, and the type name does
+// not carry the display width), so it parses as an integer like the other
+// integer types; BOOL/BOOLEAN/BIT accept ASCII boolean text or a single raw
+// 0/1 byte (MySQL BIT(1)).
 func bytesToAnyErr(t any, colType string) (any, error) {
 	v, ok := t.([]byte)
 	if !ok {
 		return t, nil
 	}
 	value := string(v)
-	switch colType {
-	case "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "YEAR":
+	switch strings.ToUpper(strings.TrimSpace(colType)) {
+	case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "YEAR",
+		"INT2", "INT4", "INT8", "SERIAL", "SMALLSERIAL", "BIGSERIAL":
 		return strconv.ParseInt(value, 10, 64)
-	case "TINYINT", "BOOL", "BOOLEAN", "BIT":
+	case "TINYINT UNSIGNED", "SMALLINT UNSIGNED", "MEDIUMINT UNSIGNED",
+		"INT UNSIGNED", "INTEGER UNSIGNED", "BIGINT UNSIGNED":
+		return strconv.ParseUint(value, 10, 64)
+	case "BOOL", "BOOLEAN", "BIT":
+		if len(v) == 1 && v[0] <= 1 {
+			return v[0] == 1, nil
+		}
 		return strconv.ParseBool(value)
-	case "FLOAT", "DOUBLE":
+	case "FLOAT", "DOUBLE", "DOUBLE PRECISION", "REAL", "FLOAT4", "FLOAT8":
 		return strconv.ParseFloat(value, 64)
-	case "DECIMAL":
+	case "DECIMAL", "NUMERIC", "MONEY":
 		if DecimalAsFloat {
 			return strconv.ParseFloat(value, 64)
 		}
@@ -2650,22 +2654,24 @@ func bytesToAnyErr(t any, colType string) (any, error) {
 	case "NULL":
 		return nil, nil
 	case "ENUM", "SET":
+		// Drivers return plain text for ENUM/SET; only a JSON array text
+		// (some JSON-backed columns) decodes to a slice.
 		var s []any
-		if err := json.Unmarshal(v, &s); err != nil {
-			return value, err
+		if err := json.Unmarshal(v, &s); err == nil {
+			return s, nil
 		}
-		return s, nil
+		return value, nil
 	}
 	return value, nil
 }
 
-func mapScanRawValue(raw any, colType string, target reflect.Type) any {
+func mapScanRawValue(raw any, colType string, target reflect.Type) (any, error) {
 	if target.Kind() == reflect.Slice && target.Elem().Kind() == reflect.Uint8 && isBinaryColumnType(colType) {
 		if value, ok := raw.([]byte); ok {
-			return append([]byte(nil), value...)
+			return append([]byte(nil), value...), nil
 		}
 	}
-	return bytesToAny(raw, colType)
+	return bytesToAnyErr(raw, colType)
 }
 
 func isBinaryColumnType(colType string) bool {
@@ -2706,7 +2712,11 @@ func (s *mapRowScanner) scan(scanner interface{ Scan(...any) error }) (map[strin
 	}
 	m := make(map[string]any, len(s.columns))
 	for i, colName := range s.columns {
-		m[colName] = bytesToAny(s.values[i], s.typeNames[i])
+		value, err := bytesToAnyErr(s.values[i], s.typeNames[i])
+		if err != nil {
+			return nil, fmt.Errorf("column %q: %w", colName, err)
+		}
+		m[colName] = value
 	}
 	return m, nil
 }
@@ -2721,7 +2731,19 @@ func (s *mapRowScanner) scanTyped(scanner interface{ Scan(...any) error }, mapTy
 	dest := reflect.MakeMapWithSize(mapType, len(s.columns))
 	valueType := mapType.Elem()
 	for i, column := range s.columns {
-		raw := mapScanRawValue(s.values[i], s.typeNames[i], valueType)
+		var raw any
+		if valueType.Kind() == reflect.String || isByteSliceType(valueType) {
+			// Text/bytes destinations take the raw driver value as-is;
+			// convertMapValue copies []byte so the map never aliases the
+			// driver's buffer.
+			raw = s.values[i]
+		} else {
+			value, err := bytesToAnyErr(s.values[i], s.typeNames[i])
+			if err != nil {
+				return reflect.Value{}, fmt.Errorf("column %q: %w", column, err)
+			}
+			raw = value
+		}
 		if valueType.Kind() == reflect.Interface && valueType.NumMethod() == 0 {
 			value := reflect.Zero(valueType)
 			if raw != nil {
@@ -2750,56 +2772,20 @@ func columnTypeName(colTypes []*sql.ColumnType, i int) string {
 	return ""
 }
 
+// convertMapValue converts a raw driver value to target under the same
+// strict rules as struct scanning (see nullSafe.Scan): NULL becomes the zero
+// value, numeric/bool/time values scanned into a string are formatted
+// (decimal for numbers, never a rune conversion), legitimate widening and
+// string parsing are allowed, and narrowing, truncation, or a type mismatch
+// is an error rather than a silently wrapped or zeroed value.
 func convertMapValue(raw any, target reflect.Type) (reflect.Value, error) {
 	if raw == nil {
 		return reflect.Zero(target), nil
 	}
-	if target.Kind() == reflect.String {
-		if b, ok := raw.([]byte); ok {
-			return reflect.ValueOf(string(b)).Convert(target), nil
-		}
-		rv := reflect.ValueOf(raw)
-		var value string
-		switch rv.Kind() {
-		case reflect.String:
-			value = rv.String()
-		case reflect.Bool:
-			value = strconv.FormatBool(rv.Bool())
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			value = strconv.FormatInt(rv.Int(), 10)
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-			value = strconv.FormatUint(rv.Uint(), 10)
-		case reflect.Float32, reflect.Float64:
-			value = strconv.FormatFloat(rv.Float(), 'g', -1, rv.Type().Bits())
-		case reflect.Struct:
-			if tm, ok := raw.(time.Time); ok {
-				value = tm.Format(time.RFC3339Nano)
-			} else {
-				return reflect.Value{}, fmt.Errorf("cannot convert %T to %s", raw, target.String())
-			}
-		case reflect.Interface:
-			if rv.IsNil() {
-				return reflect.Zero(target), nil
-			}
-			return convertMapValue(rv.Elem().Interface(), target)
-		default:
-			return reflect.Value{}, fmt.Errorf("cannot convert %T to %s", raw, target.String())
-		}
-		return reflect.ValueOf(value).Convert(target), nil
-	}
-
-	if target.Kind() == reflect.Interface && target.NumMethod() == 0 {
-		return reflect.ValueOf(raw), nil
-	}
-
-	rv := reflect.ValueOf(raw)
-	if rv.Type().AssignableTo(target) {
-		return rv, nil
-	}
-	if rv.Type().ConvertibleTo(target) {
-		return rv.Convert(target), nil
-	}
 	if target.Kind() == reflect.Ptr {
+		if rv := reflect.ValueOf(raw); rv.Type().AssignableTo(target) {
+			return rv, nil
+		}
 		elem, err := convertMapValue(raw, target.Elem())
 		if err != nil {
 			return reflect.Value{}, err
@@ -2808,7 +2794,26 @@ func convertMapValue(raw any, target reflect.Type) (reflect.Value, error) {
 		ptr.Elem().Set(elem)
 		return ptr, nil
 	}
-	return reflect.Value{}, fmt.Errorf("cannot convert %T to %s", raw, target.String())
+	dest := reflect.New(target).Elem()
+	directErr := assignDirect(dest, raw)
+	if directErr == nil {
+		return dest, nil
+	}
+	if isStringLikeValue(raw) {
+		stringErr := assignFromStringLike(dest, raw)
+		if stringErr == nil {
+			return dest, nil
+		}
+		if jsonScanApplicable(dest) {
+			if err := tryJSONAssign(dest, raw); err == nil {
+				return dest, nil
+			} else {
+				return reflect.Value{}, err
+			}
+		}
+		return reflect.Value{}, stringErr
+	}
+	return reflect.Value{}, directErr
 }
 
 // FIXME: StructScan was the very first bit of API in sqlx, and now unfortunately
@@ -2821,7 +2826,7 @@ func convertMapValue(raw any, target reflect.Type) (reflect.Value, error) {
 // allocate structs for the entire result, use Queryx and see sqlx.Rows.StructScan.
 // If rows is sqlx.Rows, it will use its mapper, otherwise it will use the default.
 func StructScan(rows Rowsi, dest any) error {
-	return ScannAll(rows, dest, true)
+	return ScanAll(rows, dest, true)
 
 }
 
@@ -2840,13 +2845,35 @@ type nullSafe struct {
 	dest any
 }
 
+// Scan implements sql.Scanner with NULL-to-zero semantics and strict
+// conversion:
+//
+//   - Only an actual nil source (SQL NULL) produces the zero value (or a nil
+//     pointer). An empty string, the string "null", or any other non-nil
+//     value is data and must convert successfully.
+//   - Legitimate widening and parsing are allowed: int64 into wider or
+//     in-range narrower integers, int into float, an integral in-range float
+//     into an integer, "123" into an integer, []byte into string, and time
+//     strings into time.Time.
+//   - Lossy or invalid conversions are errors, never silent corruption:
+//     narrowing overflow (300 into int8), a non-integral or out-of-range
+//     float into an integer, an integer other than 0/1 into a bool, an
+//     unparseable string, and any other type mismatch.
+//   - A numeric or bool value scanned into a string field is formatted
+//     (decimal for integers, 'g' format for floats, "true"/"false" for
+//     bools, RFC3339Nano for time.Time); it is never converted to the rune
+//     with that code point.
+//
+// On error the destination is left as it was before the call, as far as the
+// top-level value is concerned (a partially decoded JSON document may have
+// mutated nested slices/maps).
 func (ns *nullSafe) Scan(src any) error {
 	// Use custom type's Scan method if implemented.
 	if scanner, ok := ns.dest.(sql.Scanner); ok {
 		return scanner.Scan(src)
 	}
-	if nullSafeFast(ns.dest, src) {
-		return nil
+	if handled, err := nullSafeFast(ns.dest, src); handled {
+		return err
 	}
 	rv := reflect.ValueOf(ns.dest)
 	if rv.Kind() != reflect.Ptr || rv.IsNil() {
@@ -2857,6 +2884,17 @@ func (ns *nullSafe) Scan(src any) error {
 		destVal.Set(reflect.Zero(destVal.Type()))
 		return nil
 	}
+	// Snapshot the top-level destination so a failed conversion restores it
+	// instead of leaving a freshly allocated zero pointer behind.
+	orig := destVal.Interface()
+	restore := func(err error) error {
+		if orig == nil {
+			destVal.Set(reflect.Zero(destVal.Type()))
+		} else {
+			destVal.Set(reflect.ValueOf(orig))
+		}
+		return err
+	}
 	// Walk pointer levels and check if any intermediate type implements
 	// sql.Scanner. This handles cases like *uuid.UUID where the outer
 	// **uuid.UUID does not implement Scanner but the inner *uuid.UUID does
@@ -2866,13 +2904,19 @@ func (ns *nullSafe) Scan(src any) error {
 			checkVal.Set(reflect.New(checkVal.Type().Elem()))
 		}
 		if scanner, ok := checkVal.Interface().(sql.Scanner); ok {
-			return scanner.Scan(src)
+			if err := scanner.Scan(src); err != nil {
+				return restore(err)
+			}
+			return nil
 		}
 	}
 	// Also check if the addressable base value implements Scanner via pointer receiver.
 	if destVal.CanAddr() {
 		if scanner, ok := destVal.Addr().Interface().(sql.Scanner); ok {
-			return scanner.Scan(src)
+			if err := scanner.Scan(src); err != nil {
+				return restore(err)
+			}
+			return nil
 		}
 	}
 	assignVal := destVal
@@ -2882,23 +2926,34 @@ func (ns *nullSafe) Scan(src any) error {
 		}
 		assignVal = assignVal.Elem()
 	}
-	if err := assignDirect(assignVal, src); err == nil {
+	directErr := assignDirect(assignVal, src)
+	if directErr == nil {
 		return nil
 	}
-	if err := assignFromStringLike(assignVal, src); err == nil {
-		return nil
+	if isStringLikeValue(src) {
+		stringErr := assignFromStringLike(assignVal, src)
+		if stringErr == nil {
+			return nil
+		}
+		if jsonScanApplicable(assignVal) {
+			if err := tryJSONAssign(assignVal, src); err == nil {
+				return nil
+			} else {
+				return restore(err)
+			}
+		}
+		return restore(stringErr)
 	}
-	if err := tryJSONAssign(assignVal, src); err == nil {
-		return nil
-	}
-	assignVal.Set(reflect.Zero(assignVal.Type()))
-	return nil
+	return restore(directErr)
 }
 
 // nullSafeFast handles the common native dest/src combinations without
-// reflection. It returns false when the slow path must be used. Semantics
-// mirror the slow path (NULL -> zero value, Go conversion rules for numerics).
-func nullSafeFast(dest, src any) bool {
+// reflection. handled=false means the slow path must be used; handled=true
+// with a non-nil error is a definitive conversion failure (overflow, or an
+// integer other than 0/1 into a bool) and the destination is unchanged.
+// Semantics mirror the slow path: NULL (nil src) -> zero value, narrowing
+// range-checked, never wrapped.
+func nullSafeFast(dest, src any) (handled bool, err error) {
 	switch d := dest.(type) {
 	case *string:
 		switch v := src.(type) {
@@ -2909,7 +2964,7 @@ func nullSafeFast(dest, src any) bool {
 		case []byte:
 			*d = string(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *int64:
 		switch v := src.(type) {
@@ -2918,88 +2973,115 @@ func nullSafeFast(dest, src any) bool {
 		case int64:
 			*d = v
 		default:
-			return false
+			return false, nil
 		}
 	case *int:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if err := checkInt64Range(v, strconv.IntSize, "int"); err != nil {
+				return true, err
+			}
 			*d = int(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *int32:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if err := checkInt64Range(v, 32, "int32"); err != nil {
+				return true, err
+			}
 			*d = int32(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *int16:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if err := checkInt64Range(v, 16, "int16"); err != nil {
+				return true, err
+			}
 			*d = int16(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *int8:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if err := checkInt64Range(v, 8, "int8"); err != nil {
+				return true, err
+			}
 			*d = int8(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *uint64:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if v < 0 {
+				return true, scanOverflowError(src, "uint64")
+			}
 			*d = uint64(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *uint:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if err := checkUint64Range(v, strconv.IntSize, "uint"); err != nil {
+				return true, err
+			}
 			*d = uint(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *uint32:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if err := checkUint64Range(v, 32, "uint32"); err != nil {
+				return true, err
+			}
 			*d = uint32(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *uint16:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if err := checkUint64Range(v, 16, "uint16"); err != nil {
+				return true, err
+			}
 			*d = uint16(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *uint8:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case int64:
+			if err := checkUint64Range(v, 8, "uint8"); err != nil {
+				return true, err
+			}
 			*d = uint8(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *float64:
 		switch v := src.(type) {
@@ -3010,16 +3092,22 @@ func nullSafeFast(dest, src any) bool {
 		case int64:
 			*d = float64(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *float32:
 		switch v := src.(type) {
 		case nil:
 			*d = 0
 		case float64:
+			f := float32(v)
+			if math.IsInf(float64(f), 0) && !math.IsInf(v, 0) {
+				return true, scanOverflowError(src, "float32")
+			}
+			*d = f
+		case int64:
 			*d = float32(v)
 		default:
-			return false
+			return false, nil
 		}
 	case *bool:
 		switch v := src.(type) {
@@ -3027,8 +3115,17 @@ func nullSafeFast(dest, src any) bool {
 			*d = false
 		case bool:
 			*d = v
+		case int64:
+			switch v {
+			case 0:
+				*d = false
+			case 1:
+				*d = true
+			default:
+				return true, fmt.Errorf("squealx: cannot scan int64 value %d into bool: only 0 and 1 are valid", v)
+			}
 		default:
-			return false
+			return false, nil
 		}
 	case *time.Time:
 		switch v := src.(type) {
@@ -3037,61 +3134,127 @@ func nullSafeFast(dest, src any) bool {
 		case time.Time:
 			*d = v
 		default:
-			return false
+			return false, nil
 		}
 	case **string:
-		return fastPtr(d, src, func(s any) (string, bool) {
+		return fastPtr(d, src, func(s any) (string, bool, error) {
 			switch v := s.(type) {
 			case string:
-				return v, true
+				return v, true, nil
 			case []byte:
-				return string(v), true
+				return string(v), true, nil
 			}
-			return "", false
+			return "", false, nil
 		})
 	case **int64:
-		return fastPtr(d, src, func(s any) (int64, bool) { v, ok := s.(int64); return v, ok })
+		return fastPtr(d, src, func(s any) (int64, bool, error) {
+			v, ok := s.(int64)
+			return v, ok, nil
+		})
 	case **int:
-		return fastPtr(d, src, func(s any) (int, bool) { v, ok := s.(int64); return int(v), ok })
+		return fastPtr(d, src, func(s any) (int, bool, error) {
+			v, ok := s.(int64)
+			if !ok {
+				return 0, false, nil
+			}
+			if err := checkInt64Range(v, strconv.IntSize, "int"); err != nil {
+				return 0, true, err
+			}
+			return int(v), true, nil
+		})
 	case **int32:
-		return fastPtr(d, src, func(s any) (int32, bool) { v, ok := s.(int64); return int32(v), ok })
+		return fastPtr(d, src, func(s any) (int32, bool, error) {
+			v, ok := s.(int64)
+			if !ok {
+				return 0, false, nil
+			}
+			if err := checkInt64Range(v, 32, "int32"); err != nil {
+				return 0, true, err
+			}
+			return int32(v), true, nil
+		})
 	case **float64:
-		return fastPtr(d, src, func(s any) (float64, bool) {
+		return fastPtr(d, src, func(s any) (float64, bool, error) {
 			switch v := s.(type) {
 			case float64:
-				return v, true
+				return v, true, nil
 			case int64:
-				return float64(v), true
+				return float64(v), true, nil
 			}
-			return 0, false
+			return 0, false, nil
 		})
 	case **bool:
-		return fastPtr(d, src, func(s any) (bool, bool) { v, ok := s.(bool); return v, ok })
+		return fastPtr(d, src, func(s any) (bool, bool, error) {
+			switch v := s.(type) {
+			case bool:
+				return v, true, nil
+			case int64:
+				switch v {
+				case 0:
+					return false, true, nil
+				case 1:
+					return true, true, nil
+				default:
+					return false, true, fmt.Errorf("squealx: cannot scan int64 value %d into bool: only 0 and 1 are valid", v)
+				}
+			}
+			return false, false, nil
+		})
 	case **time.Time:
-		return fastPtr(d, src, func(s any) (time.Time, bool) { v, ok := s.(time.Time); return v, ok })
+		return fastPtr(d, src, func(s any) (time.Time, bool, error) {
+			v, ok := s.(time.Time)
+			return v, ok, nil
+		})
 	default:
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
+}
+
+func scanOverflowError(src any, dest string) error {
+	return fmt.Errorf("squealx: cannot scan %T value %v into %s: value out of range", src, src, dest)
+}
+
+func checkInt64Range(v int64, bits int, dest string) error {
+	if bits >= 64 {
+		return nil
+	}
+	lo := -(int64(1) << (bits - 1))
+	hi := int64(1)<<(bits-1) - 1
+	if v < lo || v > hi {
+		return scanOverflowError(v, dest)
+	}
+	return nil
+}
+
+func checkUint64Range(v int64, bits int, dest string) error {
+	if v < 0 || (bits < 64 && uint64(v) > uint64(1)<<bits-1) {
+		return scanOverflowError(v, dest)
+	}
+	return nil
 }
 
 // fastPtr handles pointer-to-scalar destinations without reflection. NULL
 // leaves the pointer nil; a matching source always gets a fresh allocation so
-// a row value retained by the caller never aliases a later row. Mismatches
-// fall back to the lenient slow path.
-func fastPtr[T any](d **T, src any, conv func(any) (T, bool)) bool {
+// a row value retained by the caller never aliases a later row. A conversion
+// that reports handled with an error (overflow) leaves the destination
+// unchanged; other mismatches fall back to the slow path.
+func fastPtr[T any](d **T, src any, conv func(any) (T, bool, error)) (bool, error) {
 	if src == nil {
 		*d = nil
-		return true
+		return true, nil
 	}
-	v, ok := conv(src)
+	v, ok, err := conv(src)
+	if err != nil {
+		return true, err
+	}
 	if !ok {
-		return false
+		return false, nil
 	}
 	p := new(T)
 	*p = v
 	*d = p
-	return true
+	return true, nil
 }
 
 var (
@@ -3139,9 +3302,10 @@ func computeNativeNullHandling(t reflect.Type) bool {
 		// NULL sets the pointer to nil, matching zero-value semantics.
 		e := t.Elem()
 		// Pointer-to-scalar (and *time.Time) deliberately stay wrapped: the
-		// wrapper keeps lenient semantics (string->number/time parsing, zero
-		// on mismatch) and nullSafeFast handles the native cases without
-		// reflection, so skipping would only trade robustness for nothing.
+		// wrapper keeps squealx semantics (NULL -> nil pointer, string ->
+		// number/time parsing, strict conversion errors) and nullSafeFast
+		// handles the native cases without reflection, so skipping would
+		// only trade robustness for nothing.
 		if reflect.PointerTo(e).Implements(scannerType) {
 			return true
 		}
@@ -3164,20 +3328,304 @@ func (ns *nullSafe) Value() (driver.Value, error) {
 
 var timeType = reflect.TypeOf(time.Time{})
 
+func isByteSliceType(t reflect.Type) bool {
+	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
+}
+
+func isRuneSliceType(t reflect.Type) bool {
+	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Int32
+}
+
+// isStringLikeValue reports whether src can be treated as text for parsing
+// into the destination: string and []byte (including named types) and
+// fmt.Stringer values. time.Time is excluded: it is a typed value, and
+// parsing its String form into another type would mask a mismatch.
+func isStringLikeValue(src any) bool {
+	switch src.(type) {
+	case string, []byte:
+		return true
+	case time.Time:
+		return false
+	}
+	rv := reflect.ValueOf(src)
+	if rv.IsValid() && (rv.Kind() == reflect.String || isByteSliceType(rv.Type())) {
+		return true
+	}
+	_, ok := src.(fmt.Stringer)
+	return ok
+}
+
+// jsonScanApplicable reports whether a text source may be JSON-decoded into
+// dest. Byte slices take the raw bytes and time.Time takes the time parser,
+// so neither goes through JSON.
+func jsonScanApplicable(destVal reflect.Value) bool {
+	if destVal.Type() == timeType || isByteSliceType(destVal.Type()) {
+		return false
+	}
+	switch destVal.Kind() {
+	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array:
+		return true
+	}
+	return false
+}
+
+func scanMismatchError(src any, dest reflect.Type) error {
+	return fmt.Errorf("squealx: cannot scan %T into %s", src, dest)
+}
+
+// assignDirect assigns src to destVal under the strict conversion rules
+// documented on nullSafe.Scan. String/[]byte sources destined for a
+// non-text type are reported as mismatches here; the caller then tries
+// assignFromStringLike (parsing) and tryJSONAssign.
 func assignDirect(destVal reflect.Value, src any) error {
 	srcVal := reflect.ValueOf(src)
 	if !srcVal.IsValid() {
-		return fmt.Errorf("invalid source value")
+		return fmt.Errorf("squealx: cannot scan NULL into %s via assignDirect", destVal.Type())
+	}
+	// []byte destinations always copy: the driver's buffer may be reused for
+	// the next row.
+	if isByteSliceType(srcVal.Type()) && isByteSliceType(destVal.Type()) {
+		cp := reflect.MakeSlice(destVal.Type(), srcVal.Len(), srcVal.Len())
+		reflect.Copy(cp, srcVal)
+		destVal.Set(cp)
+		return nil
 	}
 	if srcVal.Type().AssignableTo(destVal.Type()) {
 		destVal.Set(srcVal)
 		return nil
 	}
-	if srcVal.Type().ConvertibleTo(destVal.Type()) {
-		destVal.Set(srcVal.Convert(destVal.Type()))
+	if destVal.Kind() == reflect.Interface {
+		if srcVal.Type().Implements(destVal.Type()) {
+			destVal.Set(srcVal)
+			return nil
+		}
+		return scanMismatchError(src, destVal.Type())
+	}
+	if destVal.Kind() == reflect.Ptr {
+		elem := reflect.New(destVal.Type().Elem())
+		if err := assignDirect(elem.Elem(), src); err != nil {
+			return err
+		}
+		destVal.Set(elem)
 		return nil
 	}
-	return fmt.Errorf("not assignable")
+	// Dereference pointer/interface sources; a typed nil is not SQL NULL
+	// (only an untyped nil is) and cannot convert.
+	for srcVal.Kind() == reflect.Ptr || srcVal.Kind() == reflect.Interface {
+		if srcVal.IsNil() {
+			return fmt.Errorf("squealx: cannot scan typed nil %T into %s", src, destVal.Type())
+		}
+		srcVal = srcVal.Elem()
+	}
+	if isByteSliceType(srcVal.Type()) && isByteSliceType(destVal.Type()) {
+		cp := reflect.MakeSlice(destVal.Type(), srcVal.Len(), srcVal.Len())
+		reflect.Copy(cp, srcVal)
+		destVal.Set(cp)
+		return nil
+	}
+	if srcVal.Type().AssignableTo(destVal.Type()) {
+		destVal.Set(srcVal)
+		return nil
+	}
+
+	switch destVal.Kind() {
+	case reflect.String:
+		switch {
+		case srcVal.Kind() == reflect.String:
+			destVal.SetString(srcVal.String())
+		case isByteSliceType(srcVal.Type()):
+			destVal.SetString(string(srcVal.Bytes()))
+		case isRuneSliceType(srcVal.Type()):
+			destVal.SetString(string(srcVal.Convert(reflect.TypeOf([]rune(nil))).Interface().([]rune)))
+		case isIntKind(srcVal.Kind()):
+			// Decimal formatting, never a rune conversion: 65 -> "65".
+			destVal.SetString(strconv.FormatInt(srcVal.Int(), 10))
+		case isUintKind(srcVal.Kind()):
+			destVal.SetString(strconv.FormatUint(srcVal.Uint(), 10))
+		case isFloatKind(srcVal.Kind()):
+			destVal.SetString(strconv.FormatFloat(srcVal.Float(), 'g', -1, srcVal.Type().Bits()))
+		case srcVal.Kind() == reflect.Bool:
+			destVal.SetString(strconv.FormatBool(srcVal.Bool()))
+		case srcVal.Type() == timeType:
+			destVal.SetString(srcVal.Interface().(time.Time).Format(time.RFC3339Nano))
+		default:
+			return scanMismatchError(src, destVal.Type())
+		}
+		return nil
+	case reflect.Bool:
+		switch {
+		case srcVal.Kind() == reflect.Bool:
+			destVal.SetBool(srcVal.Bool())
+		case isIntKind(srcVal.Kind()):
+			return setBoolFromInt(destVal, srcVal.Int(), src)
+		case isUintKind(srcVal.Kind()):
+			switch srcVal.Uint() {
+			case 0:
+				destVal.SetBool(false)
+			case 1:
+				destVal.SetBool(true)
+			default:
+				return fmt.Errorf("squealx: cannot scan %T value %v into bool: only 0 and 1 are valid", src, src)
+			}
+		case isByteSliceType(srcVal.Type()) && srcVal.Len() == 1 && srcVal.Index(0).Uint() <= 1:
+			// MySQL BIT(1) arrives as a single raw 0/1 byte.
+			destVal.SetBool(srcVal.Index(0).Uint() == 1)
+		default:
+			return scanMismatchError(src, destVal.Type())
+		}
+		return nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		switch {
+		case isIntKind(srcVal.Kind()):
+			if destVal.OverflowInt(srcVal.Int()) {
+				return scanOverflowError(src, destVal.Type().String())
+			}
+			destVal.SetInt(srcVal.Int())
+		case isUintKind(srcVal.Kind()):
+			u := srcVal.Uint()
+			bits := destVal.Type().Bits()
+			limit := uint64(1)<<(bits-1) - 1
+			if bits == 64 {
+				limit = math.MaxInt64
+			}
+			if u > limit {
+				return scanOverflowError(src, destVal.Type().String())
+			}
+			destVal.SetInt(int64(u))
+		case isFloatKind(srcVal.Kind()):
+			f := srcVal.Float()
+			bits := destVal.Type().Bits()
+			lo := -math.Ldexp(1, bits-1)
+			hi := math.Ldexp(1, bits-1) // exclusive
+			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < lo || f >= hi {
+				return fmt.Errorf("squealx: cannot scan %T value %v into %s: not an in-range integer", src, src, destVal.Type())
+			}
+			destVal.SetInt(int64(f))
+		default:
+			return scanMismatchError(src, destVal.Type())
+		}
+		return nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		switch {
+		case isIntKind(srcVal.Kind()):
+			i := srcVal.Int()
+			if i < 0 || destVal.OverflowUint(uint64(i)) {
+				return scanOverflowError(src, destVal.Type().String())
+			}
+			destVal.SetUint(uint64(i))
+		case isUintKind(srcVal.Kind()):
+			if destVal.OverflowUint(srcVal.Uint()) {
+				return scanOverflowError(src, destVal.Type().String())
+			}
+			destVal.SetUint(srcVal.Uint())
+		case isFloatKind(srcVal.Kind()):
+			f := srcVal.Float()
+			hi := math.Ldexp(1, destVal.Type().Bits()) // exclusive
+			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f >= hi {
+				return fmt.Errorf("squealx: cannot scan %T value %v into %s: not an in-range unsigned integer", src, src, destVal.Type())
+			}
+			destVal.SetUint(uint64(f))
+		default:
+			return scanMismatchError(src, destVal.Type())
+		}
+		return nil
+	case reflect.Float32, reflect.Float64:
+		var f float64
+		switch {
+		case isFloatKind(srcVal.Kind()):
+			f = srcVal.Float()
+		case isIntKind(srcVal.Kind()):
+			f = float64(srcVal.Int())
+		case isUintKind(srcVal.Kind()):
+			f = float64(srcVal.Uint())
+		default:
+			return scanMismatchError(src, destVal.Type())
+		}
+		destVal.SetFloat(f)
+		if math.IsInf(destVal.Float(), 0) && !math.IsInf(f, 0) {
+			destVal.SetFloat(0)
+			return scanOverflowError(src, destVal.Type().String())
+		}
+		return nil
+	case reflect.Complex64, reflect.Complex128:
+		if srcVal.Kind() == reflect.Complex64 || srcVal.Kind() == reflect.Complex128 {
+			destVal.SetComplex(srcVal.Complex())
+			return nil
+		}
+		return scanMismatchError(src, destVal.Type())
+	case reflect.Slice:
+		// Byte slices were handled above; rune slices take text.
+		if isRuneSliceType(destVal.Type()) {
+			switch {
+			case srcVal.Kind() == reflect.String:
+				destVal.Set(reflect.ValueOf([]rune(srcVal.String())).Convert(destVal.Type()))
+				return nil
+			case isByteSliceType(srcVal.Type()):
+				destVal.Set(reflect.ValueOf([]rune(string(srcVal.Bytes()))).Convert(destVal.Type()))
+				return nil
+			}
+		}
+	case reflect.Array:
+		if destVal.Type().Elem().Kind() == reflect.Uint8 {
+			var b []byte
+			switch {
+			case isByteSliceType(srcVal.Type()):
+				b = srcVal.Bytes()
+			case srcVal.Kind() == reflect.String:
+				b = []byte(srcVal.String())
+			}
+			if b != nil {
+				if len(b) != destVal.Len() {
+					return fmt.Errorf("squealx: cannot scan %d bytes into %s", len(b), destVal.Type())
+				}
+				reflect.Copy(destVal, reflect.ValueOf(b))
+				return nil
+			}
+		}
+	}
+	// Same-kind composite conversions (named struct/map/slice/array/pointer
+	// types with identical underlying types) cannot lose information.
+	if srcVal.Kind() == destVal.Kind() && srcVal.Type().ConvertibleTo(destVal.Type()) {
+		switch destVal.Kind() {
+		case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array,
+			reflect.Ptr, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+			destVal.Set(srcVal.Convert(destVal.Type()))
+			return nil
+		}
+	}
+	return scanMismatchError(src, destVal.Type())
+}
+
+func isIntKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return true
+	}
+	return false
+}
+
+func isUintKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return true
+	}
+	return false
+}
+
+func isFloatKind(k reflect.Kind) bool {
+	return k == reflect.Float32 || k == reflect.Float64
+}
+
+func setBoolFromInt(destVal reflect.Value, v int64, src any) error {
+	switch v {
+	case 0:
+		destVal.SetBool(false)
+	case 1:
+		destVal.SetBool(true)
+	default:
+		return fmt.Errorf("squealx: cannot scan %T value %v into bool: only 0 and 1 are valid", src, src)
+	}
+	return nil
 }
 
 func assignFromStringLike(destVal reflect.Value, src any) error {
@@ -3185,67 +3633,112 @@ func assignFromStringLike(destVal reflect.Value, src any) error {
 	case string:
 		return assignFromString(destVal, v)
 	case []byte:
-		if destVal.Kind() == reflect.Slice && destVal.Type().Elem().Kind() == reflect.Uint8 {
-			cp := append([]byte(nil), v...)
-			destVal.Set(reflect.ValueOf(cp))
+		if isByteSliceType(destVal.Type()) {
+			cp := reflect.MakeSlice(destVal.Type(), len(v), len(v))
+			reflect.Copy(cp, reflect.ValueOf(v))
+			destVal.Set(cp)
 			return nil
 		}
 		return assignFromString(destVal, string(v))
-	case fmt.Stringer:
-		return assignFromString(destVal, v.String())
-	default:
-		return fmt.Errorf("not string-like")
+	case time.Time:
+		return scanMismatchError(src, destVal.Type())
 	}
+	rv := reflect.ValueOf(src)
+	if rv.IsValid() {
+		if rv.Kind() == reflect.String {
+			return assignFromString(destVal, rv.String())
+		}
+		if isByteSliceType(rv.Type()) {
+			return assignFromString(destVal, string(rv.Bytes()))
+		}
+	}
+	if s, ok := src.(fmt.Stringer); ok {
+		return assignFromString(destVal, s.String())
+	}
+	return scanMismatchError(src, destVal.Type())
 }
 
+var durationType = reflect.TypeOf(time.Duration(0))
+
+// assignFromString parses s into destVal. Only an actual nil source is SQL
+// NULL (handled by the caller): an empty string or the string "null" is data
+// here, so parsing it into a non-text destination is an error, not a zero
+// value. Text destinations receive s exactly, untrimmed; numeric, bool, and
+// time parsing ignores surrounding whitespace. Parse failures are errors.
 func assignFromString(destVal reflect.Value, s string) error {
-	s = strings.TrimSpace(s)
-	if s == "" || strings.EqualFold(s, "null") {
-		destVal.Set(reflect.Zero(destVal.Type()))
-		return nil
-	}
+	trimmed := strings.TrimSpace(s)
 	switch destVal.Kind() {
 	case reflect.String:
 		destVal.SetString(s)
 		return nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		i64, err := strconv.ParseInt(s, 10, destVal.Type().Bits())
+		i64, err := strconv.ParseInt(trimmed, 10, destVal.Type().Bits())
 		if err != nil {
-			return err
+			if destVal.Type() == durationType {
+				if d, derr := time.ParseDuration(trimmed); derr == nil {
+					destVal.SetInt(int64(d))
+					return nil
+				}
+			}
+			return fmt.Errorf("squealx: cannot scan string %q into %s: %w", s, destVal.Type(), err)
 		}
 		destVal.SetInt(i64)
 		return nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		u64, err := strconv.ParseUint(s, 10, destVal.Type().Bits())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		u64, err := strconv.ParseUint(trimmed, 10, destVal.Type().Bits())
 		if err != nil {
-			return err
+			return fmt.Errorf("squealx: cannot scan string %q into %s: %w", s, destVal.Type(), err)
 		}
 		destVal.SetUint(u64)
 		return nil
 	case reflect.Float32, reflect.Float64:
-		f64, err := strconv.ParseFloat(s, destVal.Type().Bits())
+		f64, err := strconv.ParseFloat(trimmed, destVal.Type().Bits())
 		if err != nil {
-			return err
+			return fmt.Errorf("squealx: cannot scan string %q into %s: %w", s, destVal.Type(), err)
 		}
 		destVal.SetFloat(f64)
 		return nil
-	case reflect.Bool:
-		b, err := strconv.ParseBool(s)
+	case reflect.Complex64, reflect.Complex128:
+		c, err := strconv.ParseComplex(trimmed, destVal.Type().Bits())
 		if err != nil {
-			return err
+			return fmt.Errorf("squealx: cannot scan string %q into %s: %w", s, destVal.Type(), err)
+		}
+		destVal.SetComplex(c)
+		return nil
+	case reflect.Bool:
+		if len(s) == 1 && s[0] <= 1 {
+			// Raw BIT(1) byte delivered as a string.
+			destVal.SetBool(s[0] == 1)
+			return nil
+		}
+		b, err := strconv.ParseBool(trimmed)
+		if err != nil {
+			return fmt.Errorf("squealx: cannot scan string %q into bool: %w", s, err)
 		}
 		destVal.SetBool(b)
 		return nil
 	case reflect.Slice:
+		if isByteSliceType(destVal.Type()) {
+			destVal.SetBytes([]byte(s))
+			return nil
+		}
+		if isRuneSliceType(destVal.Type()) {
+			destVal.Set(reflect.ValueOf([]rune(s)).Convert(destVal.Type()))
+			return nil
+		}
+	case reflect.Array:
 		if destVal.Type().Elem().Kind() == reflect.Uint8 {
-			destVal.Set(reflect.ValueOf([]byte(s)))
+			if len(s) != destVal.Len() {
+				return fmt.Errorf("squealx: cannot scan %d bytes into %s", len(s), destVal.Type())
+			}
+			reflect.Copy(destVal, reflect.ValueOf([]byte(s)))
 			return nil
 		}
 	case reflect.Struct:
 		if destVal.Type() == timeType {
-			tm, err := parseFlexibleTime(s)
+			tm, err := parseFlexibleTime(trimmed)
 			if err != nil {
-				return err
+				return fmt.Errorf("squealx: cannot scan string %q into time.Time: %w", s, err)
 			}
 			destVal.Set(reflect.ValueOf(tm))
 			return nil
@@ -3256,7 +3749,7 @@ func assignFromString(destVal reflect.Value, s string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("unhandled string assignment")
+	return fmt.Errorf("squealx: cannot scan string into %s", destVal.Type())
 }
 
 func parseFlexibleTime(s string) (time.Time, error) {
@@ -3279,11 +3772,11 @@ func parseFlexibleTime(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("unsupported time format: %s", s)
 }
 
+// tryJSONAssign JSON-decodes a text source into a struct/map/slice/array
+// destination. Non-text sources are never formatted with %v to fake JSON.
 func tryJSONAssign(destVal reflect.Value, src any) error {
-	switch destVal.Kind() {
-	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array, reflect.Interface:
-	default:
-		return fmt.Errorf("json not applicable")
+	if !jsonScanApplicable(destVal) {
+		return fmt.Errorf("squealx: cannot scan %T into %s as JSON", src, destVal.Type())
 	}
 	var data []byte
 	switch v := src.(type) {
@@ -3292,17 +3785,26 @@ func tryJSONAssign(destVal reflect.Value, src any) error {
 	case string:
 		data = []byte(v)
 	default:
-		if s := fmt.Sprintf("%v", src); s != "" {
-			data = []byte(s)
+		rv := reflect.ValueOf(src)
+		switch {
+		case rv.IsValid() && rv.Kind() == reflect.String:
+			data = []byte(rv.String())
+		case rv.IsValid() && isByteSliceType(rv.Type()):
+			data = rv.Bytes()
+		default:
+			return fmt.Errorf("squealx: cannot scan %T into %s as JSON", src, destVal.Type())
 		}
 	}
 	if len(data) == 0 {
-		return fmt.Errorf("empty json data")
+		return fmt.Errorf("squealx: cannot scan empty value into %s as JSON", destVal.Type())
 	}
 	if !destVal.CanAddr() {
-		return fmt.Errorf("destination not addressable")
+		return fmt.Errorf("squealx: destination %s is not addressable", destVal.Type())
 	}
-	return json.Unmarshal(data, destVal.Addr().Interface())
+	if err := json.Unmarshal(data, destVal.Addr().Interface()); err != nil {
+		return fmt.Errorf("squealx: cannot scan JSON into %s: %w", destVal.Type(), err)
+	}
+	return nil
 }
 
 // fieldsByTraversal fills a values interface with fields from the passed value based
@@ -3386,8 +3888,19 @@ func fieldsByTraversalArena(octx *reflectx.ObjectContext, v reflect.Value, trave
 		}
 		f := octx.FieldForIndexes(traversal)
 		dest := f.Addr().Interface()
-		if ns, ok := values[i].(*nullSafe); ok && len(traversal) == 1 {
-			ns.dest = dest
+		if len(traversal) == 1 && values[i] != nil {
+			// The wrapper decision for this column was made on the first
+			// row and is cached in the values slice itself: a *nullSafe
+			// entry is retargeted, any other entry is a native destination
+			// pointer to retarget. This keeps the per-row path free of the
+			// nativeNullHandling type-cache lookup. Callers always pass a
+			// zeroed or same-traversals values slice (scanScratch clears on
+			// release), so a non-nil entry can only be our own previous row.
+			if ns, ok := values[i].(*nullSafe); ok {
+				ns.dest = dest
+			} else {
+				values[i] = dest
+			}
 			continue
 		}
 		// Types that handle NULL natively skip the wrapper entirely.

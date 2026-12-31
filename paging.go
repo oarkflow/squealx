@@ -1,6 +1,8 @@
 package squealx
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -20,9 +22,24 @@ type Paging struct {
 	OrderBy []string `json:"order_by" query:"order_by" form:"order_by"`
 	Limit   int      `json:"limit" query:"limit" form:"limit"`
 	Page    int      `json:"page" query:"page" form:"page"`
-	// MaxPageLimit, when > 0, caps Limit. It is never read from user input.
+	// MaxPageLimit caps Limit. It is never read from user input. When
+	// zero, DefaultMaxPageLimit applies, so a caller-supplied Limit can
+	// never request an unbounded page; set MaxPageLimit higher to allow
+	// larger pages explicitly.
 	MaxPageLimit int `json:"-" query:"-" form:"-"`
 }
+
+// DefaultMaxPageLimit is the page-size cap applied when
+// Paging.MaxPageLimit is zero.
+const DefaultMaxPageLimit = 1000
+
+// Reserved named parameters bound by the paging helpers. User queries and
+// parameter maps must not use these names; a user's own :limit/:offset
+// parameters are left untouched and bind from the caller's map.
+const (
+	pagingLimitParam  = "__squealx_limit"
+	pagingOffsetParam = "__squealx_offset"
+)
 
 type PaginatedResponse struct {
 	Items      any         `json:"data"`
@@ -48,6 +65,9 @@ func (p *Paging) normalize() (page, limit, offset int, err error) {
 	if in.Limit < 0 {
 		return 0, 0, 0, fmt.Errorf("invalid page limit %d", in.Limit)
 	}
+	if in.MaxPageLimit < 0 {
+		return 0, 0, 0, fmt.Errorf("invalid max page limit %d", in.MaxPageLimit)
+	}
 	if in.Page < 0 {
 		return 0, 0, 0, fmt.Errorf("invalid page number %d", in.Page)
 	}
@@ -55,8 +75,12 @@ func (p *Paging) normalize() (page, limit, offset int, err error) {
 	if limit == 0 {
 		limit = defaultPageLimit
 	}
-	if in.MaxPageLimit > 0 && limit > in.MaxPageLimit {
-		limit = in.MaxPageLimit
+	maxLimit := in.MaxPageLimit
+	if maxLimit == 0 {
+		maxLimit = DefaultMaxPageLimit
+	}
+	if limit > maxLimit {
+		limit = maxLimit
 	}
 	page = in.Page
 	if page < 1 {
@@ -207,14 +231,14 @@ func prepareRawQuery(db *DB, query string, paging *Paging) (string, error) {
 	}
 	switch driver {
 	case "mysql", "nrmysql", "mariadb":
-		q += " LIMIT :offset, :limit"
+		q += " LIMIT :" + pagingOffsetParam + ", :" + pagingLimitParam
 	case "sql-server", "sqlserver", "mssql", "ms-sql":
 		if !hasOrder {
 			q += " ORDER BY (SELECT NULL)"
 		}
-		q += " OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY"
+		q += " OFFSET :" + pagingOffsetParam + " ROWS FETCH NEXT :" + pagingLimitParam + " ROWS ONLY"
 	default:
-		q += " LIMIT :limit OFFSET :offset"
+		q += " LIMIT :" + pagingLimitParam + " OFFSET :" + pagingOffsetParam
 	}
 	return q, nil
 }
@@ -229,8 +253,41 @@ func countQuery(query string) string {
 	return "SELECT count(*) FROM (" + q + ") AS count_query"
 }
 
-// Pages Endpoint for pagination
-func Pages(p *Param, result any) (paginator *Pagination, err error) {
+// Pages runs a paginated query: the page rows into result plus total-count
+// metadata. A nil Param, nil DB, empty query, or nil result is an error,
+// never a panic. The caller's :limit/:offset parameters (if any) bind from
+// Param.Param as written; paging binds its own reserved
+// :__squealx_limit/:__squealx_offset, which user input must not use.
+func Pages(p *Param, result any) (*Pagination, error) {
+	return PagesContext(context.Background(), p, result)
+}
+
+// PagesContext is Pages with context cancellation for both the page query
+// and the concurrent count query.
+func PagesContext(ctx context.Context, p *Param, result any) (*Pagination, error) {
+	if p == nil {
+		return nil, errors.New("squealx: nil paging Param")
+	}
+	if p.DB == nil {
+		return nil, errors.New("squealx: nil paging DB")
+	}
+	if strings.TrimSpace(p.Query) == "" {
+		return nil, errors.New("squealx: empty paging query")
+	}
+	if result == nil {
+		return nil, errors.New("squealx: nil paging result destination")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, reserved := range []string{pagingLimitParam, pagingOffsetParam} {
+		if _, ok := p.Param[reserved]; ok {
+			return nil, fmt.Errorf("squealx: parameter %q is reserved for paging", reserved)
+		}
+		if strings.Contains(p.Query, ":"+reserved) {
+			return nil, fmt.Errorf("squealx: parameter :%s is reserved for paging; rename it in the query", reserved)
+		}
+	}
 	db := p.DB
 	page, limit, offset, err := p.Paging.normalize()
 	if err != nil {
@@ -243,15 +300,19 @@ func Pages(p *Param, result any) (paginator *Pagination, err error) {
 	countSQL := countQuery(p.Query)
 
 	// Run the count concurrently; the buffered channel guarantees no leak.
+	// Both parameter maps are clones, so neither goroutine shares the
+	// caller's map.
 	type countOutcome struct {
 		n   int64
 		err error
 	}
 	countResult := make(chan countOutcome, 1)
-	countParams := p.Param
+	countParams := cloneMap(p.Param)
+	if countParams == nil {
+		countParams = make(map[string]any)
+	}
 	go func() {
-		var n int64
-		err := db.NamedGet(&n, countSQL, countParams)
+		n, err := namedGetContext(ctx, db, countSQL, countParams)
 		countResult <- countOutcome{n, err}
 	}()
 
@@ -259,9 +320,9 @@ func Pages(p *Param, result any) (paginator *Pagination, err error) {
 	if params == nil {
 		params = make(map[string]any)
 	}
-	params["limit"] = limit
-	params["offset"] = offset
-	err = db.NamedSelect(result, sql, params)
+	params[pagingLimitParam] = limit
+	params[pagingOffsetParam] = offset
+	err = namedSelectContext(ctx, db, result, sql, params)
 	oc := <-countResult
 	if err != nil {
 		return nil, err
@@ -272,7 +333,7 @@ func Pages(p *Param, result any) (paginator *Pagination, err error) {
 	count := oc.n
 	total := int(math.Ceil(float64(count) / float64(limit)))
 
-	paginator = &Pagination{
+	paginator := &Pagination{
 		TotalRecords: count,
 		Page:         page,
 		Offset:       offset,
@@ -288,6 +349,35 @@ func Pages(p *Param, result any) (paginator *Pagination, err error) {
 		paginator.NextPage = page + 1
 	}
 	return paginator, nil
+}
+
+func namedSelectContext(ctx context.Context, db *DB, dest any, query string, params map[string]any) error {
+	sanitized, err := SanitizeQuery(query, params)
+	if err != nil {
+		return err
+	}
+	rows, err := db.NamedQueryContext(ctx, sanitized, params)
+	if err != nil {
+		return err
+	}
+	return scanAllAndCloseContext(ctx, rows, dest, false)
+}
+
+func namedGetContext(ctx context.Context, db *DB, query string, params map[string]any) (int64, error) {
+	sanitized, err := SanitizeQuery(query, params)
+	if err != nil {
+		return 0, err
+	}
+	rows, err := db.NamedQueryContext(ctx, sanitized, params)
+	if err != nil {
+		return 0, err
+	}
+	row := &Row{rows: rows, unsafe: db.unsafe, Mapper: db.Mapper}
+	var n int64
+	if err := row.scanAny(&n, false); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func validateOrderBy(orderBy []string) error {
@@ -314,6 +404,11 @@ func (p Pagination) IsEmpty() bool {
 }
 
 func Paginate(db *DB, query string, result any, paging Paging, params ...map[string]any) PaginatedResponse {
+	return PaginateContext(context.Background(), db, query, result, paging, params...)
+}
+
+// PaginateContext is Paginate with context cancellation.
+func PaginateContext(ctx context.Context, db *DB, query string, result any, paging Paging, params ...map[string]any) PaginatedResponse {
 	p := &Param{
 		DB:     db,
 		Query:  query,
@@ -322,7 +417,7 @@ func Paginate(db *DB, query string, result any, paging Paging, params ...map[str
 	if len(params) > 0 {
 		p.Param = params[0]
 	}
-	pages, err := Pages(p, result)
+	pages, err := PagesContext(ctx, p, result)
 	if err != nil {
 		return PaginatedResponse{
 			Error: err,
@@ -341,6 +436,11 @@ type PaginatedTypedResponse[T any] struct {
 }
 
 func PaginateTyped[T any](db *DB, query string, paging Paging, params ...map[string]any) PaginatedTypedResponse[T] {
+	return PaginateTypedContext[T](context.Background(), db, query, paging, params...)
+}
+
+// PaginateTypedContext is PaginateTyped with context cancellation.
+func PaginateTypedContext[T any](ctx context.Context, db *DB, query string, paging Paging, params ...map[string]any) PaginatedTypedResponse[T] {
 	p := &Param{
 		DB:     db,
 		Query:  query,
@@ -350,7 +450,7 @@ func PaginateTyped[T any](db *DB, query string, paging Paging, params ...map[str
 		p.Param = params[0]
 	}
 	var result []T
-	pages, err := Pages(p, &result)
+	pages, err := PagesContext(ctx, p, &result)
 	if err != nil {
 		return PaginatedTypedResponse[T]{
 			Items: result,

@@ -125,26 +125,49 @@ func (db *DB) PrepareNamedContext(ctx context.Context, query string) (*NamedStmt
 	return prepareNamedContext(ctx, db, query)
 }
 
-// NamedQueryContext using this DB.
-// Any named placeholder parameters are replaced with fields from arg.
+// NamedQueryContext using this DB. Before-hooks run once at the named
+// stage; see the hook contract in named.go.
 func (db *DB) NamedQueryContext(ctx context.Context, query string, arg any) (*Rows, error) {
-	return NamedQueryContext(ctx, db, query, arg)
+	return executeNamed(ctx, db, db.driverName, db.Mapper, query, arg,
+		func(ctx context.Context, q string, args []any) (*Rows, error) {
+			rows, err := db.cachedQuery(ctx, q, args)
+			return wrapRows(rows, err, db.Mapper, db.unsafe)
+		})
 }
 
-// NamedExecContext using this DB.
-// Any named placeholder parameters are replaced with fields from arg.
+// NamedExecContext using this DB. Before-hooks run once at the named stage;
+// see the hook contract in named.go.
 func (db *DB) NamedExecContext(ctx context.Context, query string, arg any) (sql.Result, error) {
-	query, err := SanitizeQuery(query, arg)
+	return executeNamed(ctx, db, db.driverName, db.Mapper, query, arg,
+		func(ctx context.Context, q string, args []any) (sql.Result, error) {
+			return db.cachedExec(ctx, q, args)
+		})
+}
+
+// NamedSelectContext using this DB.
+func (db *DB) NamedSelectContext(ctx context.Context, dest any, query string, arg any) error {
+	sanitized, err := SanitizeQuery(query, arg)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	fn := func(query string, args []any) (sql.Result, error) {
-		if len(args) == 0 {
-			return NamedExecContext(ctx, db, query, arg)
-		}
-		return NamedExecContext(ctx, db, query, args[0])
+	if !IsNamedQuery(sanitized) {
+		return db.SelectContext(ctx, dest, sanitized, arg)
 	}
-	return handleTwo(fn, db, ctx, query, arg)
+	rows, err := db.namedQuerySanitized(ctx, sanitized, arg, true)
+	if err != nil {
+		return err
+	}
+	return scanAllAndCloseContext(ctx, rows, dest, false)
+}
+
+// NamedGetContext using this DB.
+func (db *DB) NamedGetContext(ctx context.Context, dest any, query string, arg any) error {
+	rows, err := db.NamedQueryContext(ctx, query, arg)
+	if err != nil {
+		return err
+	}
+	row := &Row{rows: rows, unsafe: db.unsafe, Mapper: db.Mapper}
+	return row.scanAny(dest, false)
 }
 
 func (db *DB) QueryContext(ctx context.Context, query string, args ...any) (SQLRows, error) {
@@ -256,6 +279,14 @@ func (db *DB) TransactionTx(ctx context.Context, opts *sql.TxOptions, fn func(tx
 	if err != nil {
 		return err
 	}
+	// Roll back on panic so the connection/locks are not leaked; the panic
+	// itself propagates to the caller.
+	defer func() {
+		if p := recover(); p != nil {
+			_ = tx.Rollback()
+			panic(p)
+		}
+	}()
 	if err = fn(tx); err == nil {
 		return tx.Commit()
 	}
@@ -272,6 +303,12 @@ func (db *DB) TransactionTxx(ctx context.Context, opts *sql.TxOptions, fn func(t
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if p := recover(); p != nil {
+			_ = txx.Rollback()
+			panic(p)
+		}
+	}()
 	if err = fn(txx); err == nil {
 		return txx.Commit()
 	}
@@ -297,7 +334,8 @@ func (db *DB) MustBeginTx(ctx context.Context, opts *sql.TxOptions) *Tx {
 	return tx
 }
 
-// MustExecContext (panic) runs MustExec using this database.
+// MustExecContext (panic) runs MustExec using this database. It panics on
+// any error, including sanitize and hook errors.
 // Any placeholder parameters are replaced with supplied args.
 func (db *DB) MustExecContext(ctx context.Context, query string, args ...any) sql.Result {
 	query, err := SanitizeQuery(query, args...)
@@ -305,10 +343,13 @@ func (db *DB) MustExecContext(ctx context.Context, query string, args ...any) sq
 		panic(err)
 	}
 	fn := func(query string, args []any) (sql.Result, error) {
-		return MustExecContext(ctx, db, query, args...), nil
+		return db.cachedExec(ctx, query, args)
 	}
-	rows, _ := handleTwo(fn, db, ctx, query, args...)
-	return rows
+	res, err := handleTwo(fn, db, ctx, query, args...)
+	if err != nil {
+		panic(err)
+	}
+	return res
 }
 
 // BeginTxx begins a transaction and returns an *sqlx.Tx instead of an
@@ -444,12 +485,40 @@ func (c *Conn) SelectContext(ctx context.Context, dest any, query string, args .
 	return SelectContext(ctx, c, dest, query, args...)
 }
 
+// NamedQueryContext within a transaction. Before-hooks run once at the
+// named stage; see the hook contract in named.go.
 func (tx *Tx) NamedQueryContext(ctx context.Context, query string, arg any) (*Rows, error) {
-	query, err := SanitizeQuery(query, arg)
+	return executeNamed(ctx, tx, tx.driverName, tx.Mapper, query, arg,
+		func(ctx context.Context, q string, args []any) (*Rows, error) {
+			rows, err := tx.SQLTx.QueryContext(ctx, q, args...)
+			return wrapRows(rows, err, tx.Mapper, tx.unsafe)
+		})
+}
+
+// NamedSelectContext within a transaction.
+func (tx *Tx) NamedSelectContext(ctx context.Context, dest any, query string, arg any) error {
+	sanitized, err := SanitizeQuery(query, arg)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return NamedQueryContext(ctx, tx, query, arg)
+	if !IsNamedQuery(sanitized) {
+		return tx.SelectContext(ctx, dest, sanitized, arg)
+	}
+	rows, err := tx.namedQuerySanitized(ctx, sanitized, arg, true)
+	if err != nil {
+		return err
+	}
+	return scanAllAndCloseContext(ctx, rows, dest, false)
+}
+
+// NamedGetContext within a transaction.
+func (tx *Tx) NamedGetContext(ctx context.Context, dest any, query string, arg any) error {
+	rows, err := tx.NamedQueryContext(ctx, query, arg)
+	if err != nil {
+		return err
+	}
+	row := &Row{rows: rows, unsafe: tx.unsafe, Mapper: tx.Mapper}
+	return row.scanAny(dest, false)
 }
 
 // GetContext using this Conn.
@@ -543,7 +612,7 @@ func (tx *Tx) PrepareNamedContext(ctx context.Context, query string) (*NamedStmt
 func (tx *Tx) MustExecContext(ctx context.Context, query string, args ...any) sql.Result {
 	query, err := SanitizeQuery(query, args...)
 	if err != nil {
-		return nil
+		panic(err)
 	}
 	return MustExecContext(ctx, tx, query, args...)
 }
@@ -580,6 +649,9 @@ func (tx *Tx) GetContext(ctx context.Context, dest any, query string, args ...an
 // Any placeholder parameters are replaced with supplied args.
 func (tx *Tx) QueryRowxContext(ctx context.Context, query string, args ...any) *Row {
 	row, _ := tx.QueryRowContext(ctx, query, args...).(*Row)
+	if row == nil {
+		return &Row{err: errors.New("squealx: transaction query row returned no row wrapper"), unsafe: tx.unsafe, Mapper: tx.Mapper}
+	}
 	return row
 }
 
@@ -603,7 +675,16 @@ func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) SQ
 		rows, err := tx.SQLTx.QueryContext(ctx, query, args...)
 		return &Row{rows: rows, err: err, unsafe: tx.unsafe, Mapper: tx.Mapper}, err
 	}
-	row, _ := handleTwoTx(fn, tx, ctx, query, args...)
+	row, hookErr := handleTwoTx(fn, tx, ctx, query, args...)
+	if hookErr != nil {
+		if row != nil {
+			hookErr = joinCloseError(hookErr, closeIfPossible(row.rows))
+		}
+		return &Row{err: hookErr, unsafe: tx.unsafe, Mapper: tx.Mapper}
+	}
+	if row == nil {
+		return &Row{err: errors.New("squealx: transaction query row returned no row wrapper"), unsafe: tx.unsafe, Mapper: tx.Mapper}
+	}
 	return row
 }
 
@@ -620,12 +701,13 @@ func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.R
 
 // NamedExecContext using this Tx.
 // Any named placeholder parameters are replaced with fields from arg.
+// NamedExecContext within a transaction. Before-hooks run once at the
+// named stage; see the hook contract in named.go.
 func (tx *Tx) NamedExecContext(ctx context.Context, query string, arg any) (sql.Result, error) {
-	query, err := SanitizeQuery(query, arg)
-	if err != nil {
-		return nil, err
-	}
-	return NamedExecContext(ctx, tx, query, arg)
+	return executeNamed(ctx, tx, tx.driverName, tx.Mapper, query, arg,
+		func(ctx context.Context, q string, args []any) (sql.Result, error) {
+			return tx.SQLTx.ExecContext(ctx, q, args...)
+		})
 }
 
 // SelectContext using the prepared statement.
@@ -727,7 +809,7 @@ func (db *DB) SmartSelectContext(ctx context.Context, dest any, query string, ar
 		row := &Row{rows: rows, unsafe: db.unsafe, Mapper: db.Mapper}
 		return row.scanAny(dest, false)
 	}
-	if InReg.MatchString(sanitized) {
+	if inMatches(sanitized) {
 		expanded, params, err := db.In(sanitized, args...)
 		if err != nil {
 			return err

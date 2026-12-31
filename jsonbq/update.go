@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	sqlx "github.com/oarkflow/squealx"
@@ -20,6 +21,7 @@ type UpdateQuery struct {
 	sets       []*SetExpr
 	conditions []Condition
 	returning  []string
+	allowAll   bool
 }
 
 // SetExpr represents a jsonb_set operation
@@ -58,23 +60,33 @@ func (u *UpdateQuery) Where(conds ...Condition) *UpdateQuery {
 	return u
 }
 
-// Returning adds RETURNING clause
+// AllowAll explicitly permits updating every row. Without a Where
+// condition or AllowAll, Build/Exec fail with ErrWholeTableWrite.
+func (u *UpdateQuery) AllowAll() *UpdateQuery {
+	u.allowAll = true
+	return u
+}
+
+// Returning adds a RETURNING clause of plain/qualified identifiers or *.
 func (u *UpdateQuery) Returning(cols ...string) *UpdateQuery {
 	u.returning = cols
 	return u
 }
 
-// Build generates SQL and args
+// Build generates SQL and args. No Set/SetData, or no Where without
+// AllowAll, is an error rather than an empty or whole-table statement.
 func (u *UpdateQuery) Build() (string, []any, error) {
+	if len(u.sets) == 0 {
+		return "", nil, errors.New("jsonbq: update requires at least one Set or SetData")
+	}
+	if countNonNilConditions(u.conditions) == 0 && !u.allowAll {
+		return "", nil, ErrWholeTableWrite
+	}
 	q := &Query{}
 
 	q.sql.WriteString("UPDATE ")
-	q.sql.WriteString(u.table)
+	q.writeTableRef(u.table)
 	q.sql.WriteString(" SET ")
-
-	if len(u.sets) == 0 {
-		return "", nil, nil
-	}
 
 	var dataExpr string
 
@@ -95,7 +107,10 @@ func (u *UpdateQuery) Build() (string, []any, error) {
 		dataExpr = q.addArg(string(jsonData)) + "::jsonb"
 	} else {
 		// Build nested jsonb_set calls into a single valid expression.
-		expr := u.columnName
+		if !validQualifiedIdent(strings.TrimSpace(u.columnName), 2, false) {
+			return "", nil, invalidIdent("jsonb column", u.columnName)
+		}
+		expr := strings.TrimSpace(u.columnName)
 		for _, s := range u.sets {
 			valToStore := s.val
 			searchable, encryptedField := false, false
@@ -133,7 +148,7 @@ func (u *UpdateQuery) Build() (string, []any, error) {
 		dataExpr = expr
 	}
 
-	q.sql.WriteString(u.columnName)
+	q.writeColumn(u.columnName)
 	q.sql.WriteString(" = ")
 	q.sql.WriteString(dataExpr)
 	if u.encrypted != nil {
@@ -141,28 +156,15 @@ func (u *UpdateQuery) Build() (string, []any, error) {
 		q.sql.WriteString(encryptionSetClause(q, dataExpr, u.encrypted))
 	}
 
-	// WHERE
-	if len(u.conditions) > 0 {
+	if countNonNilConditions(u.conditions) > 0 {
 		q.sql.WriteString(" WHERE ")
-		for i, cond := range u.conditions {
-			if i > 0 {
-				q.sql.WriteString(" AND ")
-			}
-			cond.Build(q, u.columnName)
-		}
+		writeConditions(q, u.columnName, u.conditions)
 	}
 
-	// RETURNING
-	if len(u.returning) > 0 {
-		q.sql.WriteString(" RETURNING ")
-		for idx, col := range u.returning {
-			if idx > 0 {
-				q.sql.WriteString(", ")
-			}
-			q.sql.WriteString(col)
-		}
+	q.writeReturning(u.returning)
+	if q.err != nil {
+		return "", nil, q.err
 	}
-
 	return q.String(), q.Args(), nil
 }
 
@@ -189,6 +191,9 @@ func (u *UpdateQuery) ExecContext(ctx context.Context) (sql.Result, error) {
 	}
 	if u.tx != nil {
 		return u.tx.ExecContext(ctx, sql, args...)
+	}
+	if u.db == nil {
+		return nil, errors.New("jsonbq: nil database")
 	}
 	return u.db.ExecContext(ctx, sql, args...)
 }
@@ -217,6 +222,9 @@ func (u *UpdateQuery) GetContext(ctx context.Context, dest any) error {
 	if u.tx != nil {
 		return u.tx.GetContext(ctx, dest, sql, args...)
 	}
+	if u.db == nil {
+		return errors.New("jsonbq: nil database")
+	}
 	return u.db.GetContext(ctx, dest, sql, args...)
 }
 
@@ -244,6 +252,9 @@ func (u *UpdateQuery) SelectContext(ctx context.Context, dest any) error {
 	if u.tx != nil {
 		return u.tx.SelectContext(ctx, dest, sql, args...)
 	}
+	if u.db == nil {
+		return errors.New("jsonbq: nil database")
+	}
 	return u.db.SelectContext(ctx, dest, sql, args...)
 }
 
@@ -260,6 +271,7 @@ type RemoveQuery struct {
 	removes    []*RemoveExpr
 	conditions []Condition
 	returning  []string
+	allowAll   bool
 }
 
 // RemoveExpr represents a removal operation
@@ -311,23 +323,49 @@ func (r *RemoveQuery) Where(conds ...Condition) *RemoveQuery {
 	return r
 }
 
-// Returning adds RETURNING clause
+// AllowAll explicitly permits removing fields from every row. Without a
+// Where condition or AllowAll, BuildE/Exec fail with ErrWholeTableWrite.
+func (r *RemoveQuery) AllowAll() *RemoveQuery {
+	r.allowAll = true
+	return r
+}
+
+// Returning adds a RETURNING clause of plain/qualified identifiers or *.
 func (r *RemoveQuery) Returning(cols ...string) *RemoveQuery {
 	r.returning = cols
 	return r
 }
 
-// Build generates SQL
+// Build generates SQL, returning empty SQL on a build error; use BuildE
+// to see it. Execution methods return the error directly.
 func (r *RemoveQuery) Build() (string, []any) {
+	sql, args, err := r.BuildE()
+	if err != nil {
+		return "", nil
+	}
+	return sql, args
+}
+
+// BuildE is Build with the build error returned.
+func (r *RemoveQuery) BuildE() (string, []any, error) {
+	if len(r.removes) == 0 {
+		return "", nil, errors.New("jsonbq: remove requires at least one field")
+	}
+	if countNonNilConditions(r.conditions) == 0 && !r.allowAll {
+		return "", nil, ErrWholeTableWrite
+	}
+	if !validQualifiedIdent(strings.TrimSpace(r.columnName), 2, false) {
+		return "", nil, invalidIdent("jsonb column", r.columnName)
+	}
 	q := &Query{}
 
 	q.sql.WriteString("UPDATE ")
-	q.sql.WriteString(r.table)
+	q.writeTableRef(r.table)
 	q.sql.WriteString(" SET ")
-	q.sql.WriteString(r.columnName)
+	q.writeColumn(r.columnName)
 	q.sql.WriteString(" = ")
 
-	expr := r.columnName
+	expr := strings.TrimSpace(r.columnName)
 	for _, rm := range r.removes {
 		if rm.isPath {
 			pathQ := &Query{}
@@ -343,29 +381,16 @@ func (r *RemoveQuery) Build() (string, []any) {
 		q.sql.WriteString(encryptionSetClause(q, expr, r.encrypted))
 	}
 
-	// WHERE
-	if len(r.conditions) > 0 {
+	if countNonNilConditions(r.conditions) > 0 {
 		q.sql.WriteString(" WHERE ")
-		for i, cond := range r.conditions {
-			if i > 0 {
-				q.sql.WriteString(" AND ")
-			}
-			cond.Build(q, r.columnName)
-		}
+		writeConditions(q, r.columnName, r.conditions)
 	}
 
-	// RETURNING
-	if len(r.returning) > 0 {
-		q.sql.WriteString(" RETURNING ")
-		for idx, col := range r.returning {
-			if idx > 0 {
-				q.sql.WriteString(", ")
-			}
-			q.sql.WriteString(col)
-		}
+	q.writeReturning(r.returning)
+	if q.err != nil {
+		return "", nil, q.err
 	}
-
-	return q.String(), q.Args()
+	return q.String(), q.Args(), nil
 }
 
 // Exec executes the removal
@@ -385,9 +410,15 @@ func (r *RemoveQuery) ExecContext(ctx context.Context) (sql.Result, error) {
 		}
 	}
 
-	sql, args := r.Build()
+	sql, args, err := r.BuildE()
+	if err != nil {
+		return nil, err
+	}
 	if r.tx != nil {
 		return r.tx.ExecContext(ctx, sql, args...)
+	}
+	if r.db == nil {
+		return nil, errors.New("jsonbq: nil database")
 	}
 	return r.db.ExecContext(ctx, sql, args...)
 }

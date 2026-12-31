@@ -51,17 +51,17 @@ type scopeKey string
 const tenantKey scopeKey = "tenant_scope"
 
 type Pipeline struct {
-	PipelineID   int64  `db:"pipeline_id"`
-	OrgID        int64  `db:"org_id"`
-	OwnerUserID  int64  `db:"owner_user_id"`
-	Visibility   string `db:"visibility"`
-	Name         string `db:"name"`
+	PipelineID  int64  `db:"pipeline_id"`
+	OrgID       int64  `db:"org_id"`
+	OwnerUserID int64  `db:"owner_user_id"`
+	Visibility  string `db:"visibility"`
+	Name        string `db:"name"`
 }
 
 type EntryView struct {
-	EntryID   int64  `db:"entry_id"`
-	Pipeline  string `db:"pipeline"`
-	Content   string `db:"content"`
+	EntryID  int64  `db:"entry_id"`
+	Pipeline string `db:"pipeline"`
+	Content  string `db:"content"`
 }
 
 type Document struct {
@@ -98,7 +98,7 @@ func main() {
 	scope := hooks.NewResourceScopeHook(
 		defaultResolver,
 		hooks.ScopeRule{
-			Table: "pipelines",
+			Table:     "pipelines",
 			Predicate: "({{alias}}.org_id = {{param}} AND ({{alias}}.owner_user_id = {{param}} OR {{alias}}.visibility = 'org'))",
 			ResolveArgs: func(ctx context.Context) ([]any, error) {
 				tenant, ok := tenantFromContext(ctx)
@@ -109,7 +109,7 @@ func main() {
 			},
 		},
 		hooks.ScopeRule{
-			Table: "entries",
+			Table:     "entries",
 			Predicate: "{{alias}}.pipeline_id IN (SELECT p.pipeline_id FROM pipelines p WHERE p.org_id = {{param}} AND (p.owner_user_id = {{param}} OR p.visibility = 'org'))",
 			ResolveArgs: func(ctx context.Context) ([]any, error) {
 				tenant, ok := tenantFromContext(ctx)
@@ -120,7 +120,7 @@ func main() {
 			},
 		},
 		hooks.ScopeRule{
-			Table: "documents",
+			Table:     "documents",
 			Predicate: "({{alias}}.org_id = {{param}} AND {{alias}}.classification <= {{param}})",
 			ResolveArgs: func(ctx context.Context) ([]any, error) {
 				tenant, ok := tenantFromContext(ctx)

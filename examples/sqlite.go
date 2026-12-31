@@ -36,10 +36,10 @@ type Pipeline struct {
 }
 
 type EntryView struct {
-	EntryID     int    `db:"entry_id"`
-	PipelineID  int    `db:"pipeline_id"`
-	Pipeline    string `db:"pipeline"`
-	Content     string `db:"content"`
+	EntryID    int    `db:"entry_id"`
+	PipelineID int    `db:"pipeline_id"`
+	Pipeline   string `db:"pipeline"`
+	Content    string `db:"content"`
 }
 
 type scopeKey string

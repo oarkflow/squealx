@@ -8,6 +8,17 @@ import (
 
 type metricsStartKey struct{ hook *MetricsHook }
 
+// metricsCall is the per-query state Before stores in the context. The done
+// flag makes After/OnError idempotent and, crucially, makes them no-ops when
+// this hook's Before never ran for the query (for example when an earlier
+// Before hook denied the query and the error hooks are then invoked as
+// compensation). Without that guard InFlight leaks upward when a later
+// Before hook denies, and goes negative when an earlier one does.
+type metricsCall struct {
+	started time.Time
+	done    atomic.Bool
+}
+
 type MetricsSnapshot struct {
 	Queries      uint64
 	Errors       uint64
@@ -38,20 +49,31 @@ func (h *MetricsHook) Before(ctx context.Context, query string, args ...any) (co
 		ctx = context.Background()
 	}
 	h.inFlight.Add(1)
-	return context.WithValue(ctx, metricsStartKey{hook: h}, time.Now()), query, args, nil
+	return context.WithValue(ctx, metricsStartKey{hook: h}, &metricsCall{started: time.Now()}), query, args, nil
 }
 
 func (h *MetricsHook) record(ctx context.Context, failed bool) {
+	if ctx == nil {
+		return
+	}
+	call, ok := ctx.Value(metricsStartKey{hook: h}).(*metricsCall)
+	if !ok || call == nil {
+		// Before never ran for this query (an earlier Before hook denied it,
+		// or After/OnError was called standalone): nothing was counted as
+		// in-flight, so nothing may be decremented or recorded.
+		return
+	}
+	if call.done.Swap(true) {
+		// Already recorded via After or OnError; a second terminal callback
+		// for the same query must not double-count or drive InFlight negative.
+		return
+	}
 	h.inFlight.Add(-1)
 	h.queries.Add(1)
 	if failed {
 		h.errors.Add(1)
 	}
-	started, ok := ctx.Value(metricsStartKey{hook: h}).(time.Time)
-	if !ok {
-		return
-	}
-	elapsed := time.Since(started)
+	elapsed := time.Since(call.started)
 	nanos := uint64(elapsed)
 	h.totalNanos.Add(nanos)
 	for current := h.maxNanos.Load(); nanos > current; current = h.maxNanos.Load() {

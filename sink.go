@@ -134,8 +134,10 @@ func appendJSONString(dst []byte, s string) ([]byte, error) {
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
+			// encoding/json replaces each invalid UTF-8 byte with the
+			// six-byte escape \ufffd, not a literal U+FFFD.
 			dst = append(dst, s[start:i]...)
-			dst = append(dst, '\xef', '\xbf', '\xbd')
+			dst = append(dst, `\ufffd`...)
 			i++
 			start = i
 			continue
@@ -175,6 +177,13 @@ func appendJSONBytes(dst, data []byte) []byte {
 			continue
 		}
 		r, size := utf8.DecodeRune(data[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, data[start:i]...)
+			dst = append(dst, `\ufffd`...)
+			i++
+			start = i
+			continue
+		}
 		if r == '\u2028' || r == '\u2029' {
 			dst = append(dst, data[start:i]...)
 			if r == '\u2028' {

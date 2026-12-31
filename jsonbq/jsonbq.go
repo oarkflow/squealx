@@ -24,7 +24,9 @@ type Tx struct {
 	encrypted  *encryptedModeConfig
 }
 
-// NewDB creates a new DB wrapper
+// NewDB creates a new DB wrapper. columnName must be a plain or
+// table-qualified identifier ("data", "p.data"); anything else fails at
+// query build/execution time with ErrInvalidIdentifier.
 func NewDB(db *sqlx.DB, columnName string) *DB {
 	if columnName == "" {
 		columnName = "data" // default column name
@@ -224,10 +226,23 @@ func (tx *Tx) RawSelectTemplate(dest any, query string, vars map[string]any) err
 	return tx.Select(dest, sqlText, args...)
 }
 
-// Query represents a SQL query with args
+// Query represents a SQL query with args. Build errors (invalid
+// identifiers, unmarshalable values) are recorded on the query and
+// surfaced by BuildE and every execution method; Build returns empty SQL
+// when one occurred instead of emitting unsafe or invalid SQL.
 type Query struct {
 	sql  strings.Builder
 	args []any
+	err  error
+}
+
+// Err returns the first build error recorded on the query, if any.
+func (q *Query) Err() error { return q.err }
+
+func (q *Query) fail(err error) {
+	if q.err == nil && err != nil {
+		q.err = err
+	}
 }
 
 func (q *Query) String() string {
@@ -244,9 +259,11 @@ func (q *Query) addArg(val any) string {
 	return fmt.Sprintf("$%d", len(q.args))
 }
 
-// writeColumn writes the JSONB column name
+// writeColumn writes the JSONB column name after validating it as a
+// (possibly table-qualified) identifier, e.g. "data" or "p.data".
 func (q *Query) writeColumn(columnName string) {
-	q.sql.WriteString(columnName)
+	q.writeValidated("jsonb column", columnName,
+		validQualifiedIdent(strings.TrimSpace(columnName), 2, false))
 }
 
 func (q *Query) writeStringLiteral(value string) {
@@ -277,6 +294,10 @@ type Expr struct {
 }
 
 func (e Expr) Build(q *Query, columnName string) {
+	if e.build == nil {
+		q.sql.WriteString("NULL")
+		return
+	}
 	e.build(q, columnName)
 }
 

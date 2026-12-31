@@ -4,17 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
+	"sync"
 
 	"github.com/oarkflow/squealx"
 )
 
-// errors.
-var (
-	errSelectedNamedStmtNotFound = errors.New("dbresolver: selected named stmt not found")
-)
+// ErrSelectedNamedStmtNotFound is returned when no prepared named statement
+// exists for the database a statement operation would route to.
+var ErrSelectedNamedStmtNotFound = errors.New("dbresolver: selected named stmt not found")
 
-// NamedStmt is a wrapper around sqlx.NamedStmt.
+var errSelectedNamedStmtNotFound = ErrSelectedNamedStmtNotFound
+
+// NamedStmt is a wrapper around sqlx.NamedStmt, prepared on every master
+// and read database, with the same failover and routing semantics as Stmt.
+// QueryRow variants never return nil.
 type NamedStmt interface {
 	Close() error
 	Exec(arg any) (sql.Result, error)
@@ -39,383 +42,239 @@ type NamedStmt interface {
 type namedStmt struct {
 	masters      []string
 	readReplicas []string
-
 	masterStmts  map[*squealx.DB]*squealx.NamedStmt
 	replicaStmts map[*squealx.DB]*squealx.NamedStmt
-
-	db *dbResolver
+	db           *dbResolver
+	closeOnce    sync.Once
+	closeErr     error
 }
 
-// Close closes all primary database's named statements and readable database's named statements.
-// Close wraps sqlx.NamedStmt.Close.
+var _ NamedStmt = (*namedStmt)(nil)
+
+// Close closes every underlying named statement exactly once. Idempotent.
 func (s *namedStmt) Close() error {
-	var errs []error
-	for _, pStmt := range s.masterStmts {
-		err := pStmt.Close()
-		if err != nil {
-			errs = append(errs, err)
+	s.closeOnce.Do(func() {
+		seen := make(map[*squealx.NamedStmt]struct{})
+		var errs []error
+		for _, group := range []map[*squealx.DB]*squealx.NamedStmt{s.masterStmts, s.replicaStmts} {
+			for _, underlying := range group {
+				if _, dup := seen[underlying]; dup {
+					continue
+				}
+				seen[underlying] = struct{}{}
+				if err := underlying.Close(); err != nil {
+					errs = append(errs, err)
+				}
+			}
 		}
-	}
-	for _, rStmt := range s.replicaStmts {
-		err := rStmt.Close()
-		if err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if errs != nil {
-		return errors.Join(errs...)
-	}
-
-	return nil
+		s.closeErr = errors.Join(errs...)
+	})
+	return s.closeErr
 }
 
-// Exec chooses a primary database's named statement and executes a named statement given argument.
-// Exec wraps sqlx.NamedStmt.Exec.
+func (s *namedStmt) readStmt(db *squealx.DB) (*squealx.NamedStmt, bool) {
+	if underlying, ok := s.replicaStmts[db]; ok {
+		return underlying, true
+	}
+	underlying, ok := s.masterStmts[db]
+	return underlying, ok
+}
+
+func (s *namedStmt) hasReadStmt(db *squealx.DB) bool {
+	_, ok := s.readStmt(db)
+	return ok
+}
+
+func (s *namedStmt) hasMasterStmt(db *squealx.DB) bool {
+	_, ok := s.masterStmts[db]
+	return ok
+}
+
+func readNamedStmtOp[T any](s *namedStmt, ctx context.Context, op func(*squealx.NamedStmt) (T, error)) (T, error) {
+	var zero T
+	value, err := executeRead(s.db, ctx, s.hasReadStmt, func(db *squealx.DB) (T, error) {
+		underlying, ok := s.readStmt(db)
+		if !ok {
+			return zero, ErrSelectedNamedStmtNotFound
+		}
+		return op(underlying)
+	})
+	if err != nil {
+		return zero, err
+	}
+	return value, nil
+}
+
+func writeNamedStmtOp[T any](s *namedStmt, ctx context.Context, op func(*squealx.NamedStmt) (T, error)) (T, error) {
+	var zero T
+	value, err := executeWrite(s.db, ctx, s.hasMasterStmt, func(db *squealx.DB) (T, error) {
+		underlying, ok := s.masterStmts[db]
+		if !ok {
+			return zero, ErrSelectedNamedStmtNotFound
+		}
+		return op(underlying)
+	})
+	if err != nil {
+		if errors.Is(err, ErrNoPrimaryDB) && s.db.policy != ReadOnly {
+			return zero, ErrSelectedNamedStmtNotFound
+		}
+		return zero, err
+	}
+	return value, nil
+}
+
+// Exec executes on the primary's named statement.
 func (s *namedStmt) Exec(arg any) (sql.Result, error) {
-	db := s.db.GetDB(context.Background(), s.masters)
-	stmt, ok := s.masterStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("primary db: %v", db))
-	}
-	return stmt.Exec(arg)
+	return writeNamedStmtOp(s, context.Background(), func(underlying *squealx.NamedStmt) (sql.Result, error) {
+		return underlying.Exec(arg)
+	})
 }
 
-// ExecContext chooses a primary database's named statement and executes a named statement given argument.
-// ExecContext wraps sqlx.NamedStmt.ExecContext.
+// ExecContext executes on the primary's named statement.
 func (s *namedStmt) ExecContext(ctx context.Context, arg any) (sql.Result, error) {
-	db := s.db.GetDB(ctx, s.masters)
-	stmt, ok := s.masterStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("primary db: %v", db))
-	}
-	return stmt.ExecContext(ctx, arg)
+	return writeNamedStmtOp(s, ctx, func(underlying *squealx.NamedStmt) (sql.Result, error) {
+		return underlying.ExecContext(ctx, arg)
+	})
 }
 
-// Get chooses a readable database's named statement and Get using chosen statement.
-// Get wraps sqlx.NamedStmt.Get.
+// Get scans one row from a readable named statement, with failover.
 func (s *namedStmt) Get(dest any, arg any) error {
-	db := s.db.GetDB(context.Background(), s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-	}
-	err := stmt.Get(dest, arg)
-
-	if isDBConnectionError(err) {
-		dbPrimary := s.db.GetDB(context.Background(), s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-		}
-		err = stmtPrimary.Get(dest, arg)
-	}
+	_, err := readNamedStmtOp(s, context.Background(), func(underlying *squealx.NamedStmt) (struct{}, error) {
+		return struct{}{}, underlying.Get(dest, arg)
+	})
 	return err
 }
 
-// GetContext chooses a readable database's named statement and Get using chosen statement.
-// GetContext wraps sqlx.NamedStmt.GetContext.
+// GetContext scans one row from a readable named statement, with failover.
 func (s *namedStmt) GetContext(ctx context.Context, dest any, arg any) error {
-	db := s.db.GetDB(ctx, s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-	}
-	err := stmt.GetContext(ctx, dest, arg)
-
-	if isDBConnectionError(err) {
-		dbPrimary := s.db.GetDB(ctx, s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-		}
-		err = stmtPrimary.GetContext(ctx, dest, arg)
-	}
+	_, err := readNamedStmtOp(s, ctx, func(underlying *squealx.NamedStmt) (struct{}, error) {
+		return struct{}{}, underlying.GetContext(ctx, dest, arg)
+	})
 	return err
 }
 
-// MustExec chooses a primary database's named statement
-// and executes chosen statement with given argument.
-// MustExec wraps sqlx.NamedStmt.MustExec.
+// MustExec executes on the primary's named statement or panics.
 func (s *namedStmt) MustExec(arg any) sql.Result {
-	db := s.db.GetDB(context.Background(), s.masters)
-	stmt, ok := s.masterStmts[db]
-	if !ok {
-		// Should not happen.
-		panic(errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("primary db: %v", db)))
+	result, err := s.Exec(arg)
+	if err != nil {
+		panic(err)
 	}
-	return stmt.MustExec(arg)
+	return result
 }
 
-// MustExecContext chooses a primary database's named statement
-// and executes chosen statement with given argument.
-// MustExecContext wraps sqlx.NamedStmt.MustExecContext.
+// MustExecContext executes on the primary's named statement or panics.
 func (s *namedStmt) MustExecContext(ctx context.Context, arg any) sql.Result {
-	db := s.db.GetDB(ctx, s.masters)
-	stmt, ok := s.masterStmts[db]
-	if !ok {
-		// Should not happen.
-		panic(errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("primary db: %v", db)))
+	result, err := s.ExecContext(ctx, arg)
+	if err != nil {
+		panic(err)
 	}
-	return stmt.MustExecContext(ctx, arg)
+	return result
 }
 
-// Query chooses a readable database's named statement, executes chosen statement with given argument
-// and returns sql.Rows.
-// Query wraps sqlx.NamedStmt.Query.
+// Query executes on a readable named statement, with failover.
 func (s *namedStmt) Query(arg any) (squealx.SQLRow, error) {
-	db := s.db.GetDB(context.Background(), s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-	}
-	rows, err := stmt.Query(arg)
-
-	if isDBConnectionError(err) {
-		dbPrimary := s.db.GetDB(context.Background(), s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-		}
-		rows, err = stmtPrimary.Query(arg)
-	}
-	return rows, err
+	return readNamedStmtOp(s, context.Background(), func(underlying *squealx.NamedStmt) (squealx.SQLRow, error) {
+		return underlying.Query(arg)
+	})
 }
 
-// QueryContext chooses a readable database's named statement, executes chosen statement with given argument
-// and returns sql.Rows.
-// QueryContext wraps sqlx.NamedStmt.QueryContext.
+// QueryContext executes on a readable named statement, with failover.
 func (s *namedStmt) QueryContext(ctx context.Context, arg any) (squealx.SQLRow, error) {
-	db := s.db.GetDB(ctx, s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-	}
-	rows, err := stmt.QueryContext(ctx, arg)
-
-	if isDBConnectionError(err) {
-		dbPrimary := s.db.GetDB(ctx, s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-		}
-		rows, err = stmtPrimary.QueryContext(ctx, arg)
-	}
-	return rows, err
+	return readNamedStmtOp(s, ctx, func(underlying *squealx.NamedStmt) (squealx.SQLRow, error) {
+		return underlying.QueryContext(ctx, arg)
+	})
 }
 
-// QueryRow chooses a readable database's named statement, executes chosen statement with given argument
-// and returns a *squealx.Row
-// If selected statement is not found, returns nil.
-// QueryRow wraps sqlx.NamedStmt.QueryRow.
+// QueryRow returns a row from a readable named statement; never nil.
 func (s *namedStmt) QueryRow(arg any) *squealx.Row {
-	db := s.db.GetDB(context.Background(), s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil
-	}
-	row := stmt.QueryRow(arg)
-
-	if isDBConnectionError(row.Err()) {
-		dbPrimary := s.db.GetDB(context.Background(), s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return nil
-		}
-		row = stmtPrimary.QueryRow(arg)
-	}
-	return row
+	return s.QueryRowx(arg)
 }
 
-// QueryRowContext chooses a readable database's named statement, executes chosen statement with given argument
-// and returns a *squealx.Row
-// If selected statement is not found, returns nil.
-// QueryRowContext wraps sqlx.NamedStmt.QueryRowContext.
+// QueryRowContext returns a row from a readable named statement; never nil.
 func (s *namedStmt) QueryRowContext(ctx context.Context, arg any) *squealx.Row {
-	db := s.db.GetDB(ctx, s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil
-	}
-	row := stmt.QueryRowContext(ctx, arg)
-
-	if isDBConnectionError(row.Err()) {
-		dbPrimary := s.db.GetDB(ctx, s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return nil
-		}
-		row = stmtPrimary.QueryRowContext(ctx, arg)
-	}
-	return row
+	return s.QueryRowxContext(ctx, arg)
 }
 
-// QueryRowx chooses a readable database's named statement, executes chosen statement with given argument
-// and returns a *squealx.Row
-// If selected statement is not found, returns nil.
-// QueryRowx wraps sqlx.NamedStmt.QueryRowx.
+// QueryRowx returns a row from a readable named statement, failing over on
+// connection errors; never nil.
 func (s *namedStmt) QueryRowx(arg any) *squealx.Row {
-	db := s.db.GetDB(context.Background(), s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil
-	}
-	row := stmt.QueryRowx(arg)
-
-	if isDBConnectionError(row.Err()) {
-		dbPrimary := s.db.GetDB(context.Background(), s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return nil
+	row, err := readNamedStmtOp(s, context.Background(), func(underlying *squealx.NamedStmt) (*squealx.Row, error) {
+		row := underlying.QueryRowx(arg)
+		if row == nil {
+			return nil, ErrSelectedNamedStmtNotFound
 		}
-		row = stmtPrimary.QueryRowx(arg)
+		return row, row.Err()
+	})
+	if err != nil || row == nil {
+		return squealx.NewErrorRow(err)
 	}
 	return row
 }
 
-// QueryRowxContext chooses a readable database's named statement, executes chosen statement with given argument
-// and returns a *squealx.Row
-// If selected statement is not found, returns nil.
-// QueryRowxContext wraps sqlx.NamedStmt.QueryRowxContext.
+// QueryRowxContext is QueryRowx with a context; never nil.
 func (s *namedStmt) QueryRowxContext(ctx context.Context, arg any) *squealx.Row {
-	db := s.db.GetDB(ctx, s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil
-	}
-	row := stmt.QueryRowxContext(ctx, arg)
-
-	if isDBConnectionError(row.Err()) {
-		dbPrimary := s.db.GetDB(ctx, s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return nil
+	row, err := readNamedStmtOp(s, ctx, func(underlying *squealx.NamedStmt) (*squealx.Row, error) {
+		row := underlying.QueryRowxContext(ctx, arg)
+		if row == nil {
+			return nil, ErrSelectedNamedStmtNotFound
 		}
-		row = stmtPrimary.QueryRowxContext(ctx, arg)
+		return row, row.Err()
+	})
+	if err != nil || row == nil {
+		return squealx.NewErrorRow(err)
 	}
 	return row
 }
 
-// Queryx chooses a readable database's named statement, executes chosen statement with given argument
-// and returns sqlx.Rows.
-// Queryx wraps sqlx.NamedStmt.Queryx.
+// Queryx executes on a readable named statement, with failover.
 func (s *namedStmt) Queryx(arg any) (*squealx.Rows, error) {
-	db := s.db.GetDB(context.Background(), s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-	}
-	rows, err := stmt.Queryx(arg)
-
-	if isDBConnectionError(err) {
-		dbPrimary := s.db.GetDB(context.Background(), s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-		}
-		rows, err = stmtPrimary.Queryx(arg)
-	}
-	return rows, err
+	return readNamedStmtOp(s, context.Background(), func(underlying *squealx.NamedStmt) (*squealx.Rows, error) {
+		return underlying.Queryx(arg)
+	})
 }
 
-// QueryxContext chooses a readable database's named statement, executes chosen statement with given argument
-// and returns sqlx.Rows.
-// QueryxContext wraps sqlx.NamedStmt.QueryxContext.
+// QueryxContext executes on a readable named statement, with failover.
 func (s *namedStmt) QueryxContext(ctx context.Context, arg any) (*squealx.Rows, error) {
-	db := s.db.GetDB(ctx, s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-	}
-	rows, err := stmt.QueryxContext(ctx, arg)
-
-	if isDBConnectionError(err) {
-		dbPrimary := s.db.GetDB(ctx, s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return nil, errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-		}
-		rows, err = stmtPrimary.QueryxContext(ctx, arg)
-	}
-	return rows, err
+	return readNamedStmtOp(s, ctx, func(underlying *squealx.NamedStmt) (*squealx.Rows, error) {
+		return underlying.QueryxContext(ctx, arg)
+	})
 }
 
-// Select chooses a readable database's named statement, executes chosen statement with given argument
-// Select wraps sqlx.NamedStmt.Select.
+// Select scans all rows from a readable named statement, with failover.
 func (s *namedStmt) Select(dest any, arg any) error {
-	db := s.db.GetDB(context.Background(), s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-	}
-	err := stmt.Select(dest, arg)
-
-	if isDBConnectionError(err) {
-		dbPrimary := s.db.GetDB(context.Background(), s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
+	attempts := 0
+	_, err := readNamedStmtOp(s, context.Background(), func(underlying *squealx.NamedStmt) (struct{}, error) {
+		attempts++
+		if attempts > 1 {
+			resetSliceDest(dest)
 		}
-		err = stmtPrimary.Select(dest, arg)
-	}
+		return struct{}{}, underlying.Select(dest, arg)
+	})
 	return err
 }
 
-// SelectContext chooses a readable database's named statement, executes chosen statement with given argument
-// SelectContext wraps sqlx.NamedStmt.SelectContext.
+// SelectContext scans all rows from a readable named statement, with failover.
 func (s *namedStmt) SelectContext(ctx context.Context, dest any, arg any) error {
-	db := s.db.GetDB(ctx, s.readReplicas)
-	stmt, ok := s.replicaStmts[db]
-	if !ok {
-		// Should not happen.
-		return errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
-	}
-	err := stmt.SelectContext(ctx, dest, arg)
-
-	if isDBConnectionError(err) {
-		dbPrimary := s.db.GetDB(ctx, s.masters)
-		stmtPrimary, ok := s.replicaStmts[dbPrimary]
-		if !ok {
-			// Should not happen.
-			return errors.Join(errSelectedNamedStmtNotFound, fmt.Errorf("readable db: %v", db))
+	attempts := 0
+	_, err := readNamedStmtOp(s, ctx, func(underlying *squealx.NamedStmt) (struct{}, error) {
+		attempts++
+		if attempts > 1 {
+			resetSliceDest(dest)
 		}
-		err = stmtPrimary.SelectContext(ctx, dest, arg)
-	}
+		return struct{}{}, underlying.SelectContext(ctx, dest, arg)
+	})
 	return err
 }
 
-// Unsafe chooses a primary database's named statement and returns the underlying sqlx.NamedStmt.
-// If selected statement is not found, returns nil.
-// Unsafe wraps sqlx.NamedStmt.Unsafe.
+// Unsafe returns the primary's underlying named statement, or nil.
 func (s *namedStmt) Unsafe() *squealx.NamedStmt {
-	db := s.db.GetDB(context.Background(), s.masters)
-	stmt, ok := s.masterStmts[db]
-	if !ok {
-		// Should not happen.
+	db := s.db.firstMaster()
+	if db == nil {
 		return nil
 	}
-	return stmt.Unsafe()
+	underlying, ok := s.masterStmts[db]
+	if !ok {
+		return nil
+	}
+	return underlying.Unsafe()
 }

@@ -150,13 +150,15 @@ func (db *DB) DefaultJSONBIndexesContext(ctx context.Context, table string, inde
 
 // DefaultJSONBIndexesFor is an ultra-simple helper that accepts string specs.
 // Spec format:
-//   "field"                -> text index on At("field").Text()
-//   "field:type"           -> typed index (type: text|json|bool|int|numeric)
-//   "nested.path:type"     -> nested path with dot notation
+//
+//	"field"                -> text index on At("field").Text()
+//	"field:type"           -> typed index (type: text|json|bool|int|numeric)
+//	"nested.path:type"     -> nested path with dot notation
 //
 // Example:
-//   db.DefaultJSONBIndexesFor(table,
-//     "sport", "name", "active:bool", "age:int", "stats.height:int", "stats.ppg:numeric")
+//
+//	db.DefaultJSONBIndexesFor(table,
+//	  "sport", "name", "active:bool", "age:int", "stats.height:int", "stats.ppg:numeric")
 func (db *DB) DefaultJSONBIndexesFor(table string, specs ...string) error {
 	return db.DefaultJSONBIndexesForContext(context.Background(), table, specs...)
 }
@@ -204,8 +206,11 @@ func buildCreateIndexSQL(columnName, table string, index IndexSpec) (string, err
 	}
 	b.WriteString(quoteIdentifier(index.Name))
 	b.WriteString(" ON ")
-	b.WriteString(quoteIdentifier(table))
+	b.WriteString(quoteQualifiedIdentifier(table))
 	if method := strings.TrimSpace(index.Method); method != "" {
+		if !isIdentPart(method) {
+			return "", invalidIdent("index method", method)
+		}
 		b.WriteString(" USING ")
 		b.WriteString(method)
 	}

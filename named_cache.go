@@ -9,6 +9,15 @@ import (
 const (
 	namedCacheMaxEntries  = 2048
 	namedCacheMaxQueryLen = 8 << 10
+
+	// The cache is sharded so parallel compile lookups do not contend on a
+	// single RWMutex. Eviction is approximate FIFO per shard: each shard
+	// holds namedCacheMaxEntries/namedCacheShards entries and evicts its
+	// own oldest insertion, so the total bound is preserved but a hot
+	// shard can evict while another still has room.
+	namedCacheShards     = 16
+	namedCacheShardCap   = namedCacheMaxEntries / namedCacheShards
+	namedCacheShardShift = 60 // top bits of the hash pick the shard
 )
 
 type namedCacheKey struct {
@@ -21,17 +30,39 @@ type namedCacheVal struct {
 	names []string
 }
 
-// namedCache is a bounded cache of successful compileNamedQuery results.
-// The cached names slice is shared between callers and must be treated as
-// read-only.
-var namedCache = struct {
+type namedCacheShard struct {
 	sync.RWMutex
-	m map[namedCacheKey]namedCacheVal
-	// FIFO eviction avoids clearing every hot entry whenever the cache fills.
-	// The fixed ring adds no per-insertion allocation.
-	order [namedCacheMaxEntries]namedCacheKey
+	m     map[namedCacheKey]namedCacheVal
+	order [namedCacheShardCap]namedCacheKey
 	next  int
-}{m: make(map[namedCacheKey]namedCacheVal, 64)}
+}
+
+var namedCacheShardsArr [namedCacheShards]namedCacheShard
+
+// namedCache aliases shard 0. It is retained for in-package tests/tools
+// that inspect cache size; production lookups go through the shards.
+var namedCache = &namedCacheShardsArr[0]
+
+func init() {
+	for i := range namedCacheShardsArr {
+		namedCacheShardsArr[i].m = make(map[namedCacheKey]namedCacheVal, 64)
+	}
+}
+
+// namedCacheHash is FNV-1a over the query and bind type, allocation-free.
+func namedCacheHash(query string, bindType int) uint64 {
+	h := uint64(14695981039346656037)
+	for i := 0; i < len(query); i++ {
+		h ^= uint64(query[i])
+		h *= 1099511628211
+	}
+	h ^= uint64(bindType + 1)
+	h *= 1099511628211
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
 
 // compileNamedQueryCached is compileNamedQuery with memoization. The returned
 // names slice is shared and must not be modified.
@@ -39,10 +70,11 @@ func compileNamedQueryCached(query string, bindType int) (string, []string, erro
 	if len(query) > namedCacheMaxQueryLen {
 		return compileNamedQuery(query, bindType)
 	}
+	shard := &namedCacheShardsArr[namedCacheHash(query, bindType)>>namedCacheShardShift]
 	key := namedCacheKey{query, bindType}
-	namedCache.RLock()
-	v, ok := namedCache.m[key]
-	namedCache.RUnlock()
+	shard.RLock()
+	v, ok := shard.m[key]
+	shard.RUnlock()
 	if ok {
 		return v.bound, v.names, nil
 	}
@@ -50,20 +82,16 @@ func compileNamedQueryCached(query string, bindType int) (string, []string, erro
 	if err != nil {
 		return bound, names, err
 	}
-	namedCache.Lock()
-	// Another goroutine may have populated this key after our read miss.
-	if _, exists := namedCache.m[key]; exists {
-		namedCache.Unlock()
-		return bound, names, nil
+	shard.Lock()
+	if _, exists := shard.m[key]; !exists {
+		if len(shard.m) >= namedCacheShardCap {
+			delete(shard.m, shard.order[shard.next])
+		}
+		shard.m[key] = namedCacheVal{bound, names}
+		shard.order[shard.next] = key
+		shard.next = (shard.next + 1) % namedCacheShardCap
 	}
-	if len(namedCache.m) >= namedCacheMaxEntries {
-		oldest := namedCache.order[namedCache.next]
-		delete(namedCache.m, oldest)
-	}
-	namedCache.m[key] = namedCacheVal{bound, names}
-	namedCache.order[namedCache.next] = key
-	namedCache.next = (namedCache.next + 1) % namedCacheMaxEntries
-	namedCache.Unlock()
+	shard.Unlock()
 	return bound, names, nil
 }
 
@@ -89,7 +117,8 @@ func mayContainNamedParam(q string) bool {
 
 // inMatches reports whether query matches InReg, guarded by the cheap
 // mayContainIN prefilter so the regexp engine only runs when a standalone
-// "in" token is actually present.
+// "in" token is actually present. It is a heuristic pre-check only;
+// prepareNamedInQuery does the lexical scan that decides actual expansion.
 func inMatches(query string) bool {
 	return mayContainIN(query) && InReg.MatchString(query)
 }
@@ -102,9 +131,7 @@ func isWordByte(b byte) bool {
 
 // mayContainIN is an allocation-free pre-check: it reports whether the query
 // contains a standalone "in" token (case-insensitive), which is a necessary
-// condition for InReg to match. This lets callers skip running InReg's regexp
-// engine over the full query text for the common case of queries with no IN
-// clause at all.
+// condition for InReg to match.
 func mayContainIN(q string) bool {
 	for i := 0; i+1 < len(q); i++ {
 		if q[i]|0x20 != 'i' || q[i+1]|0x20 != 'n' {

@@ -9,7 +9,7 @@ func TestLimitQueryLexicalSafety(t *testing.T) {
 		want  string
 	}{
 		{"simple", "SELECT * FROM users;", "SELECT * FROM users LIMIT 1"},
-		{"replace outer", "SELECT * FROM users LIMIT 20 OFFSET 5", "SELECT * FROM users LIMIT 1"},
+		{"replace outer", "SELECT * FROM users LIMIT 20 OFFSET 5", "SELECT * FROM users LIMIT 1 OFFSET 5"},
 		{"ignore string", "SELECT ' limit 99 ' AS note FROM users", "SELECT ' limit 99 ' AS note FROM users LIMIT 1"},
 		{"ignore subquery", "SELECT * FROM (SELECT * FROM users LIMIT 9) u", "SELECT * FROM (SELECT * FROM users LIMIT 9) u LIMIT 1"},
 		{"ignore comment", "SELECT * FROM users /* LIMIT 9 */", "SELECT * FROM users /* LIMIT 9 */ LIMIT 1"},
@@ -37,14 +37,21 @@ func TestWithReturningLexicalSafety(t *testing.T) {
 	if got := WithReturning("INSERT INTO logs(note) VALUES ('returning id');"); got != "INSERT INTO logs(note) VALUES ('returning id') RETURNING *" {
 		t.Fatalf("got %q", got)
 	}
-	if got := WithReturning("UPDATE users SET active=true RETURNING id"); got != "UPDATE users SET active=true RETURNING *" {
+	// v0.1.0: an explicit RETURNING column list is preserved.
+	if got := WithReturning("UPDATE users SET active=true RETURNING id"); got != "UPDATE users SET active=true RETURNING id" {
 		t.Fatalf("got %q", got)
 	}
 }
 
 func TestSanitizeQueryReturnsTemplateError(t *testing.T) {
-	if _, err := SanitizeQuery("SELECT {{ missing }}", map[string]any{}); err == nil {
-		t.Fatal("expected template render error")
+	// v0.1.0: template rendering is opt-in; by default {{ }} passes through
+	// literally and cannot error or interpolate argument values.
+	got, err := SanitizeQuery("SELECT {{ missing }}", map[string]any{})
+	if err != nil || got != "SELECT {{ missing }}" {
+		t.Fatalf("default must pass through literally: %q %v", got, err)
+	}
+	if _, err := SanitizeQueryWithOptions("SELECT {{ missing }}", []SanitizeOption{WithTemplateRendering(true)}, map[string]any{}); err == nil {
+		t.Fatal("expected template render error when opted in")
 	}
 }
 

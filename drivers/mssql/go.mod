@@ -1,10 +1,10 @@
 module github.com/oarkflow/squealx/drivers/mssql
 
-go 1.26.0
+go 1.26
 
 require (
 	github.com/microsoft/go-mssqldb v1.11.2
-	github.com/oarkflow/squealx v0.0.81
+	github.com/oarkflow/squealx v0.1.0
 )
 
 require (

@@ -1,17 +1,17 @@
 module examples
 
-go 1.26.0
+go 1.26
 
 require (
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/jackc/pgx/v5 v5.12.0
 	github.com/jedib0t/go-pretty/v6 v6.8.3
-	github.com/oarkflow/squealx v0.0.82
-	github.com/oarkflow/squealx/drivers/cqlite v0.0.82
-	github.com/oarkflow/squealx/drivers/mysql v0.0.82
-	github.com/oarkflow/squealx/drivers/postgres v0.0.82
-	github.com/oarkflow/squealx/drivers/sqlite v0.0.82
-	github.com/oarkflow/squealx/jsonbq v0.0.81
+	github.com/oarkflow/squealx v0.1.0
+	github.com/oarkflow/squealx/drivers/cqlite v0.1.0
+	github.com/oarkflow/squealx/drivers/mysql v0.1.0
+	github.com/oarkflow/squealx/drivers/postgres v0.1.0
+	github.com/oarkflow/squealx/drivers/sqlite v0.1.0
+	github.com/oarkflow/squealx/jsonbq v0.1.0
 	github.com/oarkflow/cqlite v1.0.0
 	modernc.org/sqlite v1.62.0
 )
@@ -26,6 +26,8 @@ replace github.com/oarkflow/squealx/drivers/postgres => ../drivers/postgres
 replace github.com/oarkflow/squealx/drivers/sqlite => ../drivers/sqlite
 
 replace github.com/oarkflow/squealx/drivers/cqlite => ../drivers/cqlite
+
+replace github.com/oarkflow/squealx/jsonbq => ../jsonbq
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect

@@ -2,11 +2,16 @@ package jsonbq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 
 	sqlx "github.com/oarkflow/squealx"
 )
+
+// MaxPageLimit caps SelectQuery.Page/Paginate page sizes, matching the
+// root paging helper's default cap.
+const MaxPageLimit = 1000
 
 // SelectQuery builds SELECT statements
 type SelectQuery struct {
@@ -25,6 +30,7 @@ type SelectQuery struct {
 	offsetVal  *int
 	distinct   bool
 	joins      []JoinClause
+	err        error // deferred build error (Page overflow, negative limit, ...)
 }
 
 type SelectExpr struct {
@@ -34,14 +40,17 @@ type SelectExpr struct {
 }
 
 type JoinClause struct {
-	raw    string
-	kind   string
-	table  string
-	conds  []Condition
-	custom bool
+	raw        string
+	kind       string
+	table      string
+	conds      []Condition
+	custom     bool
+	rawTrusted bool
 }
 
-// Select specifies columns to select
+// Select specifies columns to select. Each entry must be a plain or
+// qualified identifier, *, or identifier with an [AS] alias; expressions
+// belong in SelectExpr (with Raw for trusted SQL).
 func (s *SelectQuery) Select(cols ...string) *SelectQuery {
 	items := make([]SelectExpr, 0, len(cols))
 	for _, col := range cols {
@@ -60,7 +69,7 @@ func (s *SelectQuery) SelectExpr(exprs ...Expr) *SelectQuery {
 	return s
 }
 
-// From specifies the table
+// From specifies the table: [schema.]table with an optional [AS] alias.
 func (s *SelectQuery) From(table string) *SelectQuery {
 	s.table = table
 	return s
@@ -72,7 +81,8 @@ func (s *SelectQuery) Where(conds ...Condition) *SelectQuery {
 	return s
 }
 
-// OrderBy adds ORDER BY clause
+// OrderBy adds an ORDER BY column (qualified identifier with optional
+// ASC/DESC). Expressions belong in OrderByExpr.
 func (s *SelectQuery) OrderBy(expr string) *SelectQuery {
 	s.orderBy = append(s.orderBy, SelectExpr{raw: expr})
 	return s
@@ -106,7 +116,8 @@ func (s *SelectQuery) OrderByExprDesc(expr Expr) *SelectQuery {
 	return s.OrderByExpr(expr.Desc())
 }
 
-// GroupBy adds GROUP BY clause
+// GroupBy adds GROUP BY columns (qualified identifiers). Expressions
+// belong in GroupByExpr.
 func (s *SelectQuery) GroupBy(expr ...string) *SelectQuery {
 	for _, item := range expr {
 		s.groupBy = append(s.groupBy, SelectExpr{raw: item})
@@ -128,29 +139,55 @@ func (s *SelectQuery) Having(conds ...Condition) *SelectQuery {
 	return s
 }
 
-// Limit sets LIMIT
+// Limit sets LIMIT. A negative limit fails the build.
 func (s *SelectQuery) Limit(n int) *SelectQuery {
+	if n < 0 && s.err == nil {
+		s.err = fmt.Errorf("jsonbq: invalid limit %d", n)
+	}
 	s.limitVal = &n
 	return s
 }
 
-// Offset sets OFFSET
+// Offset sets OFFSET. A negative offset fails the build.
 func (s *SelectQuery) Offset(n int) *SelectQuery {
+	if n < 0 && s.err == nil {
+		s.err = fmt.Errorf("jsonbq: invalid offset %d", n)
+	}
 	s.offsetVal = &n
 	return s
 }
 
-// Page applies page/limit as OFFSET/LIMIT.
-// Page number is 1-based. Invalid values are normalized.
+// Page applies page/limit as OFFSET/LIMIT. Page number is 1-based;
+// limit <= 0 selects 20 and is capped at MaxPageLimit. A page whose
+// offset would overflow int fails the build instead of wrapping to a
+// negative OFFSET.
 func (s *SelectQuery) Page(page, limit int) *SelectQuery {
+	limit, offset, err := pageOffset(page, limit)
+	if err != nil {
+		if s.err == nil {
+			s.err = err
+		}
+		return s
+	}
+	return s.Limit(limit).Offset(offset)
+}
+
+// pageOffset normalizes page/limit and computes the offset with overflow
+// checking.
+func pageOffset(page, limit int) (int, int, error) {
 	if limit <= 0 {
 		limit = 20
+	}
+	if limit > MaxPageLimit {
+		limit = MaxPageLimit
 	}
 	if page <= 0 {
 		page = 1
 	}
-	offset := (page - 1) * limit
-	return s.Limit(limit).Offset(offset)
+	if page > 1 && page-1 > math.MaxInt/limit {
+		return 0, 0, fmt.Errorf("jsonbq: page %d out of range", page)
+	}
+	return limit, (page - 1) * limit, nil
 }
 
 // Distinct adds DISTINCT
@@ -159,13 +196,24 @@ func (s *SelectQuery) Distinct() *SelectQuery {
 	return s
 }
 
-// Join adds a JOIN clause
+// Join adds a structured JOIN clause such as
+// "LEFT JOIN entries e ON e.tenant_id = b.tenant_id". The clause is
+// validated as identifiers and equality conditions; anything richer must
+// use InnerJoin/LeftJoin or RawJoin with trusted application SQL.
 func (s *SelectQuery) Join(join string) *SelectQuery {
 	s.joins = append(s.joins, JoinClause{raw: join, custom: true})
 	return s
 }
 
-// InnerJoin adds an INNER JOIN with ON conditions.
+// RawJoin adds a JOIN clause verbatim. Trusted application SQL only;
+// never build it from request input.
+func (s *SelectQuery) RawJoin(join string) *SelectQuery {
+	s.joins = append(s.joins, JoinClause{raw: join, custom: true, rawTrusted: true})
+	return s
+}
+
+// InnerJoin adds an INNER JOIN on a table reference ([schema.]table with
+// optional alias) with ON conditions.
 func (s *SelectQuery) InnerJoin(table string, conds ...Condition) *SelectQuery {
 	s.joins = append(s.joins, JoinClause{kind: "JOIN", table: table, conds: conds})
 	return s
@@ -177,8 +225,22 @@ func (s *SelectQuery) LeftJoin(table string, conds ...Condition) *SelectQuery {
 	return s
 }
 
-// Build generates SQL and args
+// Build generates SQL and args. It returns empty SQL when the query
+// failed to build (invalid identifier, Page overflow, ...); use BuildE
+// to see the error. Execution methods return the error directly.
 func (s *SelectQuery) Build() (string, []any) {
+	sql, args, err := s.BuildE()
+	if err != nil {
+		return "", nil
+	}
+	return sql, args
+}
+
+// BuildE is Build with the build error returned.
+func (s *SelectQuery) BuildE() (string, []any, error) {
+	if s.err != nil {
+		return "", nil, s.err
+	}
 	q := &Query{}
 
 	// SELECT
@@ -197,26 +259,30 @@ func (s *SelectQuery) Build() (string, []any) {
 				col.expr.Build(q, s.columnName)
 				continue
 			}
-			q.sql.WriteString(col.raw)
+			q.writeSelectColumn(col.raw)
 		}
 	}
 
 	// FROM
 	if s.table != "" {
 		q.sql.WriteString(" FROM ")
-		q.sql.WriteString(s.table)
+		q.writeTableRef(s.table)
 	}
 
 	// JOINs
 	for _, join := range s.joins {
 		q.sql.WriteString(" ")
 		if join.custom {
-			q.sql.WriteString(join.raw)
+			if join.rawTrusted {
+				q.sql.WriteString(join.raw)
+			} else {
+				q.writeValidated("join", join.raw, validJoinClause(join.raw))
+			}
 			continue
 		}
 		q.sql.WriteString(join.kind)
 		q.sql.WriteString(" ")
-		q.sql.WriteString(join.table)
+		q.writeTableRef(join.table)
 		if len(join.conds) > 0 {
 			valid := countNonNilConditions(join.conds)
 			if valid == 0 {
@@ -244,7 +310,7 @@ func (s *SelectQuery) Build() (string, []any) {
 				grp.expr.Build(q, s.columnName)
 				continue
 			}
-			q.sql.WriteString(grp.raw)
+			q.writeGroupBy(grp.raw)
 		}
 	}
 
@@ -265,7 +331,7 @@ func (s *SelectQuery) Build() (string, []any) {
 				ord.expr.Build(q, s.columnName)
 				continue
 			}
-			q.sql.WriteString(ord.raw)
+			q.writeOrderBy(ord.raw)
 		}
 	}
 
@@ -281,7 +347,10 @@ func (s *SelectQuery) Build() (string, []any) {
 		q.sql.WriteString(q.addArg(*s.offsetVal))
 	}
 
-	return q.String(), q.Args()
+	if q.err != nil {
+		return "", nil, q.err
+	}
+	return q.String(), q.Args(), nil
 }
 
 // Execution methods
@@ -293,9 +362,15 @@ func (s *SelectQuery) Get(dest any) error {
 
 // GetContext scans a single row with context
 func (s *SelectQuery) GetContext(ctx context.Context, dest any) error {
-	sql, args := s.Build()
+	sql, args, err := s.BuildE()
+	if err != nil {
+		return err
+	}
 	if s.tx != nil {
 		return s.tx.GetContext(ctx, dest, sql, args...)
+	}
+	if s.db == nil {
+		return errors.New("jsonbq: nil database")
 	}
 	return s.db.GetContext(ctx, dest, sql, args...)
 }
@@ -307,9 +382,15 @@ func (s *SelectQuery) Exec(dest any) error {
 
 // SelectContext executes query with context
 func (s *SelectQuery) ExecContext(ctx context.Context, dest any) error {
-	sql, args := s.Build()
+	sql, args, err := s.BuildE()
+	if err != nil {
+		return err
+	}
 	if s.tx != nil {
 		return s.tx.SelectContext(ctx, dest, sql, args...)
+	}
+	if s.db == nil {
+		return errors.New("jsonbq: nil database")
 	}
 	return s.db.SelectContext(ctx, dest, sql, args...)
 }
@@ -321,9 +402,15 @@ func (s *SelectQuery) Query() (sqlx.SQLRows, error) {
 
 // QueryContext returns sql.Rows with context
 func (s *SelectQuery) QueryContext(ctx context.Context) (sqlx.SQLRows, error) {
-	sql, args := s.Build()
+	sql, args, err := s.BuildE()
+	if err != nil {
+		return nil, err
+	}
 	if s.tx != nil {
 		return s.tx.QueryContext(ctx, sql, args...)
+	}
+	if s.db == nil {
+		return nil, errors.New("jsonbq: nil database")
 	}
 	return s.db.QueryContext(ctx, sql, args...)
 }
@@ -335,9 +422,15 @@ func (s *SelectQuery) QueryRow() sqlx.SQLRow {
 
 // QueryRowContext returns a single row with context
 func (s *SelectQuery) QueryRowContext(ctx context.Context) sqlx.SQLRow {
-	sql, args := s.Build()
+	sql, args, err := s.BuildE()
+	if err != nil {
+		return buildErrRow{err: err}
+	}
 	if s.tx != nil {
 		return s.tx.QueryRowContext(ctx, sql, args...)
+	}
+	if s.db == nil {
+		return buildErrRow{err: errors.New("jsonbq: nil database")}
 	}
 	return s.db.QueryRowContext(ctx, sql, args...)
 }
@@ -347,24 +440,22 @@ func (s *SelectQuery) Count() (int64, error) {
 	return s.CountContext(context.Background())
 }
 
-// CountContext returns count with context
+// CountContext returns the number of matching rows. With GROUP BY/HAVING
+// it counts groups: the grouped query is wrapped in a subquery instead of
+// returning one COUNT(*) row per group.
 func (s *SelectQuery) CountContext(ctx context.Context) (int64, error) {
-	// Build count query
-	q := &SelectQuery{
-		db:         s.db,
-		tx:         s.tx,
-		columnName: s.columnName,
-		encrypted:  s.encrypted,
-		table:      s.table,
-		conditions: s.conditions,
-		joins:      s.joins,
-		groupBy:    s.groupBy,
-		having:     s.having,
+	countSQL, args, err := s.buildCountSQL()
+	if err != nil {
+		return 0, err
 	}
-	q.columns = []SelectExpr{{raw: "COUNT(*)"}}
-
 	var count int64
-	err := q.GetContext(ctx, &count)
+	if s.tx != nil {
+		err = s.tx.GetContext(ctx, &count, countSQL, args...)
+	} else if s.db != nil {
+		err = s.db.GetContext(ctx, &count, countSQL, args...)
+	} else {
+		err = errors.New("jsonbq: nil database")
+	}
 	return count, err
 }
 
@@ -383,27 +474,32 @@ func (s *SelectQuery) ExistsContext(ctx context.Context) (bool, error) {
 }
 
 // Paginate executes the query with page/limit and returns pagination metadata.
+// Limit is capped at MaxPageLimit; an overflowing page is an error.
 func (s *SelectQuery) Paginate(page, limit int, dest any) (*sqlx.Pagination, error) {
 	return s.PaginateContext(context.Background(), page, limit, dest)
 }
 
 // PaginateContext executes the query with page/limit and returns pagination metadata.
 func (s *SelectQuery) PaginateContext(ctx context.Context, page, limit int, dest any) (*sqlx.Pagination, error) {
-	if limit <= 0 {
-		limit = 20
+	limit, offset, err := pageOffset(page, limit)
+	if err != nil {
+		return nil, err
 	}
 	if page <= 0 {
 		page = 1
 	}
-	offset := (page - 1) * limit
 
-	countSQL, countArgs := s.buildCountSQL()
+	countSQL, countArgs, err := s.buildCountSQL()
+	if err != nil {
+		return nil, err
+	}
 	var total int64
-	var err error
 	if s.tx != nil {
 		err = s.tx.GetContext(ctx, &total, countSQL, countArgs...)
-	} else {
+	} else if s.db != nil {
 		err = s.db.GetContext(ctx, &total, countSQL, countArgs...)
+	} else {
+		err = errors.New("jsonbq: nil database")
 	}
 	if err != nil {
 		return nil, err
@@ -493,6 +589,7 @@ func (s *SelectQuery) clone() *SelectQuery {
 		encrypted:  s.encrypted,
 		table:      s.table,
 		distinct:   s.distinct,
+		err:        s.err,
 	}
 	cloned.columns = append([]SelectExpr(nil), s.columns...)
 	cloned.conditions = append([]Condition(nil), s.conditions...)
@@ -513,14 +610,17 @@ func (s *SelectQuery) clone() *SelectQuery {
 	return cloned
 }
 
-func (s *SelectQuery) buildCountSQL() (string, []any) {
+func (s *SelectQuery) buildCountSQL() (string, []any, error) {
 	countSource := s.clone()
 	countSource.orderBy = nil
 	countSource.limitVal = nil
 	countSource.offsetVal = nil
 
-	querySQL, args := countSource.Build()
-	return fmt.Sprintf("SELECT COUNT(*) FROM (%s) AS count_query", querySQL), args
+	querySQL, args, err := countSource.BuildE()
+	if err != nil {
+		return "", nil, err
+	}
+	return fmt.Sprintf("SELECT COUNT(*) FROM (%s) AS count_query", querySQL), args, nil
 }
 
 func countNonNilConditions(conds []Condition) int {

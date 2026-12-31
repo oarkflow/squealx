@@ -35,7 +35,10 @@ func TestConvertMapValueToStringFormatsCommonValues(t *testing.T) {
 
 func TestTypedBinaryMapValuePreservesOwnedBytes(t *testing.T) {
 	input := []byte{0x00, 0xff, 0x80}
-	got := mapScanRawValue(input, " blob ", reflect.TypeOf([]byte(nil)))
+	got, err := mapScanRawValue(input, " blob ", reflect.TypeOf([]byte(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	value, ok := got.([]byte)
 	if !ok {
 		t.Fatalf("binary value type = %T, want []byte", got)
@@ -47,7 +50,8 @@ func TestTypedBinaryMapValuePreservesOwnedBytes(t *testing.T) {
 	if value[0] != 0x00 {
 		t.Fatal("returned binary value aliases driver buffer")
 	}
-	if text := bytesToAny(input, "BLOB"); text != string([]byte{0x01, 0xff, 0x80}) {
-		t.Fatalf("interface map conversion = %#v, want compatibility string", text)
+	text, err := bytesToAnyErr(input, "BLOB")
+	if err != nil || text != string([]byte{0x01, 0xff, 0x80}) {
+		t.Fatalf("interface map conversion = %#v, %v; want compatibility string", text, err)
 	}
 }

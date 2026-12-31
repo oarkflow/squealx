@@ -163,11 +163,11 @@ func TestPrepareRawQueryLimitStripping(t *testing.T) {
 	cases := []struct {
 		driver, in, want string
 	}{
-		{"sqlite3", "select * from t limit 5 offset 2", "select * from t LIMIT :limit OFFSET :offset"},
-		{"sqlite3", "SELECT limit_col, 'LIMIT 3' FROM t WHERE id IN (SELECT id FROM u LIMIT 2)", "SELECT limit_col, 'LIMIT 3' FROM t WHERE id IN (SELECT id FROM u LIMIT 2) LIMIT :limit OFFSET :offset"},
-		{"mysql", "SELECT * FROM t;", "SELECT * FROM t LIMIT :offset, :limit"},
-		{"sqlserver", "SELECT * FROM t", "SELECT * FROM t ORDER BY (SELECT NULL) OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY"},
-		{"sqlserver", "SELECT * FROM t ORDER BY id", "SELECT * FROM t ORDER BY id OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY"},
+		{"sqlite3", "select * from t limit 5 offset 2", "select * from t LIMIT :__squealx_limit OFFSET :__squealx_offset"},
+		{"sqlite3", "SELECT limit_col, 'LIMIT 3' FROM t WHERE id IN (SELECT id FROM u LIMIT 2)", "SELECT limit_col, 'LIMIT 3' FROM t WHERE id IN (SELECT id FROM u LIMIT 2) LIMIT :__squealx_limit OFFSET :__squealx_offset"},
+		{"mysql", "SELECT * FROM t;", "SELECT * FROM t LIMIT :__squealx_offset, :__squealx_limit"},
+		{"sqlserver", "SELECT * FROM t", "SELECT * FROM t ORDER BY (SELECT NULL) OFFSET :__squealx_offset ROWS FETCH NEXT :__squealx_limit ROWS ONLY"},
+		{"sqlserver", "SELECT * FROM t ORDER BY id", "SELECT * FROM t ORDER BY id OFFSET :__squealx_offset ROWS FETCH NEXT :__squealx_limit ROWS ONLY"},
 	}
 	for _, c := range cases {
 		got, err := prepareRawQuery(&DB{driverName: c.driver}, c.in, nil)
@@ -179,7 +179,7 @@ func TestPrepareRawQueryLimitStripping(t *testing.T) {
 		}
 	}
 	got, _ := prepareRawQuery(&DB{driverName: "postgres"}, "SELECT * FROM t", &Paging{OrderBy: []string{"id desc"}})
-	if got != "SELECT * FROM t ORDER BY id desc LIMIT :limit OFFSET :offset" {
+	if got != "SELECT * FROM t ORDER BY id desc LIMIT :__squealx_limit OFFSET :__squealx_offset" {
 		t.Errorf("got %s", got)
 	}
 }

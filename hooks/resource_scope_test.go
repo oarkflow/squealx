@@ -294,6 +294,9 @@ func TestResourceScopeHook_NestedSubqueryScopedOnceWithoutDuplicatePredicates(t 
 }
 
 func TestResourceScopeHook_DoesNotRewriteScalarExpressionSubquery(t *testing.T) {
+	// Behavior change (scopefix): scalar subqueries were previously passed
+	// through unscoped, leaking cross-tenant aggregates. They are now
+	// rewritten like any other nested statement.
 	hook := NewResourceScopeHook(
 		staticResolver,
 		ScopeRule{Table: "pipelines", Column: "user_id"},
@@ -304,11 +307,11 @@ func TestResourceScopeHook_DoesNotRewriteScalarExpressionSubquery(t *testing.T) 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if rewritten != query {
-		t.Fatalf("expected scalar-expression subquery to pass through unchanged, got: %s", rewritten)
+	if !strings.Contains(rewritten, "FROM pipelines p WHERE (p.user_id = ?)") {
+		t.Fatalf("expected scalar subquery to be scoped, got: %s", rewritten)
 	}
-	if len(gotArgs) != 0 {
-		t.Fatalf("expected no added args, got %d", len(gotArgs))
+	if len(gotArgs) != 1 || gotArgs[0] != 42 {
+		t.Fatalf("expected one injected scope arg, got: %#v", gotArgs)
 	}
 }
 
@@ -595,22 +598,24 @@ func TestResourceScopeHook_InsertSelectKeepsOnConflictTail(t *testing.T) {
 }
 
 func TestResourceScopeHook_InsertValuesRejectedWhenRejectUnknownEnabled(t *testing.T) {
+	// Behavior change (scopefix): INSERT ... VALUES into a ruled table is
+	// no longer rejected as an unknown shape. The tenant column is injected
+	// with the scope value, which enforces scoping on the write itself.
 	hook := NewResourceScopeHook(
 		staticResolver,
 		ScopeRule{Table: "pipelines", Column: "tenant_id"},
 	).SetStrictMode(true).SetRejectUnknownShapes(true)
 
 	query := "INSERT INTO pipelines (name) VALUES (?)"
-	_, _, _, err := hook.Before(context.Background(), query, "build-main")
-	if err == nil {
-		t.Fatal("expected INSERT ... VALUES to be rejected when reject unknown shapes is enabled")
+	_, rewritten, gotArgs, err := hook.Before(context.Background(), query, "build-main")
+	if err != nil {
+		t.Fatalf("expected INSERT ... VALUES to be scope-enforced, got error: %v", err)
 	}
-	code, ok := ScopeDenyCodeFromError(err)
-	if !ok {
-		t.Fatalf("expected scope error, got: %v", err)
+	if rewritten != "INSERT INTO pipelines (name, tenant_id) VALUES (?, ?)" {
+		t.Fatalf("expected tenant column injection, got: %s", rewritten)
 	}
-	if code != ScopeDenyUnknownShape {
-		t.Fatalf("expected deny code %q, got %q", ScopeDenyUnknownShape, code)
+	if len(gotArgs) != 2 || gotArgs[0] != "build-main" || gotArgs[1] != 42 {
+		t.Fatalf("unexpected args for INSERT VALUES injection: %#v", gotArgs)
 	}
 }
 
@@ -626,7 +631,7 @@ func TestResourceScopeHook_MergeScopesTargetAndUsingTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(rewritten, "ON p.user_id = u.id") || !strings.Contains(rewritten, "AND (p.tenant_id = ? AND u.tenant_id = ?)") || !strings.Contains(rewritten, "WHEN MATCHED") {
+	if !strings.Contains(rewritten, "ON (p.user_id = u.id)") || !strings.Contains(rewritten, "AND (p.tenant_id = ? AND u.tenant_id = ?)") || !strings.Contains(rewritten, "WHEN MATCHED") {
 		t.Fatalf("expected MERGE ON clause to include scoped predicates, got: %s", rewritten)
 	}
 	if len(gotArgs) != 3 {
@@ -652,7 +657,7 @@ func TestResourceScopeHook_MergeUsingSubqueryScopesNestedSelect(t *testing.T) {
 	if !strings.Contains(rewritten, "FROM pipelines p WHERE (p.tenant_id = ?)") {
 		t.Fatalf("expected nested USING subquery to be scoped, got: %s", rewritten)
 	}
-	if !strings.Contains(rewritten, "ON a.pipeline_id = s.pipeline_id") || !strings.Contains(rewritten, "AND (a.tenant_id = ?)") || !strings.Contains(rewritten, "WHEN NOT MATCHED") {
+	if !strings.Contains(rewritten, "ON (a.pipeline_id = s.pipeline_id)") || !strings.Contains(rewritten, "AND (a.tenant_id = ?)") || !strings.Contains(rewritten, "WHEN NOT MATCHED") {
 		t.Fatalf("expected MERGE target to be scoped in ON clause, got: %s", rewritten)
 	}
 	if len(gotArgs) != 2 || gotArgs[0] != 42 || gotArgs[1] != 42 {

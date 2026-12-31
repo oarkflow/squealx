@@ -83,17 +83,23 @@ func TestNullSafeInts(t *testing.T) {
 	if i != 42 || i8 != 42 || i16 != 42 || i32 != 42 || i64 != 42 || u != 42 || u8 != 42 || u16 != 42 || u32 != 42 || u64 != 42 || ni != 42 {
 		t.Fatal("int scan mismatch")
 	}
-	scanInto(t, &i8, int64(300))
-	if i8 != int8(44) {
-		t.Fatalf("expected wrap, got %d", i8)
+	// v0.1.0: narrowing overflow is an error, never a silent wrap, and the
+	// destination is left unchanged.
+	if err := (&nullSafe{dest: &i8}).Scan(int64(300)); err == nil {
+		t.Fatal("expected overflow error scanning 300 into int8")
+	}
+	if i8 != 42 {
+		t.Fatalf("destination must be unchanged on error, got %d", i8)
 	}
 	scanInto(t, &i, "17")
 	if i != 17 {
 		t.Fatal("string parse")
 	}
-	scanInto(t, &i, "abc")
-	if i != 0 {
-		t.Fatal("zero on failure")
+	if err := (&nullSafe{dest: &i}).Scan("abc"); err == nil {
+		t.Fatal("expected parse error scanning \"abc\" into int")
+	}
+	if i != 17 {
+		t.Fatal("destination must be unchanged on parse failure")
 	}
 }
 
@@ -174,9 +180,9 @@ func TestNativeNullHandling(t *testing.T) {
 	}
 }
 
-// Pointer-to-scalar fields stay lenient: NULL -> nil, unparseable -> zero
-// value (non-nil pointer), strings parse into numbers and times, and a reused
-// destination never aliases a previously returned value.
+// Pointer-to-scalar fields: NULL -> nil, unparseable -> error (destination
+// unchanged, v0.1.0 strict scan), strings parse into numbers and times, and
+// a reused destination never aliases a previously returned value.
 func TestNullSafePointerScalarsLenient(t *testing.T) {
 	var pi *int64
 	scanInto(t, &pi, nil)
@@ -187,13 +193,15 @@ func TestNullSafePointerScalarsLenient(t *testing.T) {
 	if pi == nil || *pi != 42 {
 		t.Fatalf("string->*int64 parse: %v", pi)
 	}
-	scanInto(t, &pi, "abc")
-	if pi == nil || *pi != 0 {
-		t.Fatalf("unparseable must give zero, not error: %v", pi)
+	if err := (&nullSafe{dest: &pi}).Scan("abc"); err == nil {
+		t.Fatal("unparseable must error, not silently zero")
+	}
+	if pi == nil || *pi != 42 {
+		t.Fatalf("destination must be unchanged on error: %v", pi)
 	}
 	first := pi
 	scanInto(t, &pi, int64(7))
-	if pi == first || *pi != 7 || *first != 0 {
+	if pi == first || *pi != 7 || *first != 42 {
 		t.Fatal("each scan must allocate fresh so retained rows never alias")
 	}
 

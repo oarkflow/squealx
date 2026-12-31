@@ -1,8 +1,8 @@
 module github.com/oarkflow/squealx/connection-lite
 
-go 1.26.0
+go 1.24
 
-require github.com/oarkflow/squealx v0.0.81
+require github.com/oarkflow/squealx v0.1.0
 
 require (
 	github.com/oarkflow/date v0.0.5 // indirect

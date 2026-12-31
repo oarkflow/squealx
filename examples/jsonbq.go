@@ -134,7 +134,9 @@ func main() {
 		AthleteData{Name: "Giannis Antetokounmpo", Email: "giannis@example.com", Sport: "Basketball", Age: 29, Active: true},
 	}
 
-	var ids []struct{ ID int `db:"id"` }
+	var ids []struct {
+		ID int `db:"id"`
+	}
 	err = db.BatchInsert("athletes").
 		Data(athletes).
 		Returning("id").
