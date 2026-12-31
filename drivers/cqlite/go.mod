@@ -1,6 +1,6 @@
 module github.com/oarkflow/squealx/drivers/cqlite
 
-go 1.24
+go 1.26.0
 
 require (
 	github.com/oarkflow/cqlite v1.0.1

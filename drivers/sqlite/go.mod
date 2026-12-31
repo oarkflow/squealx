@@ -1,6 +1,6 @@
 module github.com/oarkflow/squealx/drivers/sqlite
 
-go 1.26
+go 1.26.0
 
 require (
 	github.com/oarkflow/squealx v0.1.0
@@ -20,4 +20,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
