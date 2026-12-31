@@ -1,4 +1,4 @@
-go 1.26
+go 1.26.0
 
 // Local development workspace for the nine published modules. It makes every
 // submodule build against this checkout instead of the published v0.1.0 pins
