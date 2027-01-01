@@ -21,6 +21,7 @@ import (
 type pgFetchTestDriver struct {
 	totalRows int
 	fetches   []int // rows actually returned by each FETCH FORWARD call
+	execs     []string
 }
 
 func (d *pgFetchTestDriver) Open(string) (driver.Conn, error) {
@@ -39,7 +40,51 @@ func (c *pgFetchTestConn) Close() error              { return nil }
 func (c *pgFetchTestConn) Begin() (driver.Tx, error) { return pgFetchTestTx{}, nil }
 
 func (c *pgFetchTestConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.driver.execs = append(c.driver.execs, query)
 	return driver.ResultNoRows, nil
+}
+
+func TestPostgresFetchCursorRunsHooks(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		t.Run(strconv.FormatBool(reject), func(t *testing.T) {
+			drv := registerPgFetchDriver(t, 3)
+			db, err := Open("postgres", "", "hooks")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			denied := errors.New("query rejected")
+			before, after := 0, 0
+			db.UseBefore(func(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
+				before++
+				if reject {
+					return ctx, query, args, denied
+				}
+				return ctx, query + " WHERE id > 0", args, nil
+			})
+			db.UseAfter(func(ctx context.Context, query string, args ...any) (context.Context, string, []any, error) {
+				after++
+				return ctx, query, args, nil
+			})
+			c, err := QueryCursorConfig[int](context.Background(), db, CursorConfig{FetchSize: 2}, "SELECT id FROM t")
+			if reject {
+				if c != nil {
+					c.Close()
+				}
+				if !errors.Is(err, denied) || len(drv.execs) != 0 || before != 1 || after != 0 {
+					t.Fatalf("rejection: err=%v execs=%v hooks=%d/%d", err, drv.execs, before, after)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if before != 1 || after != 1 || !strings.Contains(drv.execs[0], "WHERE id > 0") {
+				t.Fatalf("rewrite: execs=%v hooks=%d/%d", drv.execs, before, after)
+			}
+		})
+	}
 }
 
 func (c *pgFetchTestConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -86,6 +131,49 @@ func (r *pgFetchTestRows) Next(dest []driver.Value) error {
 }
 
 var registerPgFetchDriverOnce sync.Once
+
+type pgCleanupTx struct {
+	SQLTx
+	rollbackErr error
+	rollbacks   int
+}
+
+func (tx *pgCleanupTx) Rollback() error {
+	tx.rollbacks++
+	return tx.rollbackErr
+}
+
+func TestPostgresFetchCleanupPreservesErrors(t *testing.T) {
+	queryErr := errors.New("query failed")
+	closeErr := errors.New("batch close failed")
+	rollbackErr := errors.New("rollback failed")
+	batch := &cursorCloseRows{closeErr: closeErr}
+	tx := &pgCleanupTx{rollbackErr: rollbackErr}
+	r := &postgresFetchRows{tx: tx, batch: batch, err: queryErr}
+	err := r.Close()
+	for _, want := range []error{queryErr, closeErr, rollbackErr} {
+		if !errors.Is(err, want) {
+			t.Errorf("error %v does not contain %v", err, want)
+		}
+	}
+	_ = r.Close()
+	if tx.rollbacks != 1 || batch.closed != 1 {
+		t.Fatalf("cleanup repeated: rollback=%d close=%d", tx.rollbacks, batch.closed)
+	}
+}
+
+func TestPostgresFetchBatchCloseFailureStopsFetching(t *testing.T) {
+	closeErr := errors.New("batch close failed")
+	batch := &cursorCloseRows{closeErr: closeErr}
+	tx := &pgCleanupTx{}
+	r := &postgresFetchRows{tx: tx, batch: batch, fetchSize: 1, batchRows: 1}
+	if r.Next() || !errors.Is(r.Err(), closeErr) {
+		t.Fatalf("error = %v", r.Err())
+	}
+	if tx.rollbacks != 1 || batch.closed != 1 {
+		t.Fatalf("cleanup: rollback=%d close=%d", tx.rollbacks, batch.closed)
+	}
+}
 
 // registerPgFetchDriver registers the fake driver under the literal name
 // "postgres" (required so isPostgresDriver recognizes it), exactly once per

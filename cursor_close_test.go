@@ -1,6 +1,7 @@
 package squealx
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"testing"
@@ -392,5 +393,29 @@ func TestCursorCollectReturnsCloseError(t *testing.T) {
 	}
 	if len(values) != 1 || values[0] != 1 {
 		t.Fatalf("Collect values = %v, want [1]", values)
+	}
+}
+
+// A cursor's columns alias the slice the driver returned from Columns, which
+// drivers may share between queries. Closing a cursor must not write to it.
+func TestCursorCloseDoesNotClobberDriverColumns(t *testing.T) {
+	db := newFetchDB(t)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		c, err := QueryCursor[fetchBenchRow](ctx, db, fetchQ)
+		if err != nil {
+			t.Fatalf("cursor %d: %v", i, err)
+		}
+		if !c.Next() {
+			t.Fatalf("cursor %d: no rows: %v", i, c.Err())
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for j, name := range []string{"id", "name", "email", "score", "active", "created"} {
+			if fetchBenchCols[j] != name {
+				t.Fatalf("driver column %d clobbered: %q, want %q", j, fetchBenchCols[j], name)
+			}
+		}
 	}
 }

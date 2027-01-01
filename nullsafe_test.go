@@ -2,8 +2,8 @@ package squealx
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
+	"github.com/oarkflow/squealx/json"
 	"reflect"
 	"strconv"
 	"testing"

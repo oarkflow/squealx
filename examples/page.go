@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"examples/internal/exampledb"
 	"fmt"
 	"time"
 
@@ -41,7 +42,7 @@ func (p *Pipeline) BeforeCreate(tx *squealx.DB) error {
 }
 
 func main() {
-	db, err := postgres.Open("host=localhost user=postgres password=postgres dbname=oark_manager sslmode=disable", "test")
+	db, err := postgres.Open(exampledb.Postgres("host=localhost user=postgres password=postgres dbname=oark_manager sslmode=disable"), "test")
 	if err != nil {
 		panic(err)
 	}

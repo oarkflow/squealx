@@ -1,8 +1,9 @@
 package main
 
 import (
-	"encoding/json"
+	"examples/internal/exampledb"
 	"fmt"
+	"github.com/oarkflow/squealx/json"
 	"log"
 	"os"
 	"strings"
@@ -12,7 +13,7 @@ import (
 )
 
 func connectDB() (*squealx.DB, error) {
-	connStr := "user=postgres password=postgres host=localhost dbname=clear_dev port=5432 sslmode=disable"
+	connStr := exampledb.Postgres("user=postgres password=postgres host=localhost dbname=clear_dev port=5432 sslmode=disable")
 	db, err := postgres.Open(connStr, "postgres")
 	if err != nil {
 		return nil, err
@@ -179,6 +180,9 @@ func analyzeNodes(nodes []ExplainNode) (indexes []string) {
 }
 
 func main() {
+	// These SQL templates are trusted files shipped with the example.
+	squealx.EnableTemplateRendering(true)
+	defer squealx.EnableTemplateRendering(false)
 	db, err := connectDB()
 	if err != nil {
 		log.Fatalf("Database connection error: %v", err)

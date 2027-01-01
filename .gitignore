@@ -7,3 +7,4 @@ sqlx.iml
 .gocache
 .gomodcache
 drivers/sqlite/sqlite.test
+testdata

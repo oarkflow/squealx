@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 )
 
 type Field struct {

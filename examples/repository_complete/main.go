@@ -11,7 +11,7 @@ import (
 )
 
 type Author struct {
-	AuthorID  int        `db:"id" json:"id"`
+	AuthorID  int        `db:"id,omitempty" json:"id,omitempty"`
 	Name      string     `db:"name" json:"name"`
 	Active    bool       `db:"active" json:"active"`
 	CreatedAt time.Time  `db:"created_at" json:"created_at"`

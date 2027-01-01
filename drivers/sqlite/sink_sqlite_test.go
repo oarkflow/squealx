@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
+	"github.com/oarkflow/squealx/json"
 	"io"
 	"strconv"
 	"strings"
@@ -142,8 +142,12 @@ func TestWriteMapCursorJSONLines(t *testing.T) {
 	}
 	var buf bytes.Buffer
 	n, err := squealx.WriteMapCursorJSONLines(context.Background(), &buf, c)
+	invalid, marshalErr := json.Marshal(string([]byte{0xff, 0xfe}))
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
 	want := "{\"data\":\"hi\",\"id\":1,\"name\":\"Alice\",\"score\":1.5}\n" +
-		"{\"data\":\"\\ufffd\\ufffd\",\"id\":2,\"name\":null,\"score\":null}\n" + // invalid UTF-8 -> \ufffd, matching encoding/json
+		"{\"data\":" + string(invalid) + ",\"id\":2,\"name\":null,\"score\":null}\n" +
 		"{\"data\":null,\"id\":3,\"name\":\"a,\\\"b\\\"\",\"score\":2}\n"
 	if err != nil || n != 3 || buf.String() != want {
 		t.Fatalf("n=%d err=%v out=%q", n, err, buf.String())

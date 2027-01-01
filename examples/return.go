@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"examples/internal/exampledb"
 	"fmt"
 	"log"
 	"time"
@@ -26,7 +27,7 @@ func main() {
 	ctx := context.Background()
 
 	// ------ PostgreSQL example ------
-	pgDSN := "postgres://postgres:postgres@localhost:5432/testdb?sslmode=disable"
+	pgDSN := exampledb.Postgres("postgres://postgres:postgres@localhost:5432/testdb?sslmode=disable")
 	pgDB, err := squealx.Open("pgx", pgDSN, "test")
 	if err != nil {
 		log.Fatalf("Postgres connect error: %v", err)
@@ -68,7 +69,7 @@ func main() {
 	fmt.Printf("Postgres Deleted  → %+v\n\n", uDel)
 
 	// ------ MySQL example ------
-	myDSN := "root:root@tcp(127.0.0.1:3306)/testdb?parseTime=true"
+	myDSN := exampledb.MySQL("root:root@tcp(127.0.0.1:3306)/testdb?parseTime=true")
 	myDB, err := squealx.Open("mysql", myDSN, "test")
 	if err != nil {
 		log.Fatalf("MySQL connect error: %v", err)

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 )
 
 type Config struct {

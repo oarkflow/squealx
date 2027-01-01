@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"examples/internal/exampledb"
 	"fmt"
 	"log"
 
@@ -43,7 +44,7 @@ func (a Author) TableName() string {
 }
 
 func connectDB() (*squealx.DB, error) {
-	connStr := "user=postgres password=postgres dbname=sujit port=5432 host=localhost sslmode=disable"
+	connStr := exampledb.Postgres("user=postgres password=postgres dbname=sujit port=5432 host=localhost sslmode=disable")
 	db, err := postgres.Open(connStr, "postgres")
 	if err != nil {
 		return nil, err
@@ -155,6 +156,9 @@ func main() {
 	data, err := preloadedRepo.Find(context.Background(), map[string]any{
 		"aID": []int{1},
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 	fmt.Println("Map Example:", data, err)
 
 	// --- New example with struct type ---
@@ -165,6 +169,9 @@ func main() {
 	authors, err := preloadedAuthorRepo.Find(context.Background(), map[string]any{
 		"aID": []int{1},
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 	fmt.Println("Struct Example:", authors, err)
 
 	// --- New multi-relation example with nested preload ---
@@ -183,6 +190,9 @@ func main() {
 		// For example, to filter authors whose books have a specific bID, one could use:
 		// "books.bID": 1
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 	fmt.Println("Multi Preload Example:", authors, err)
 
 	// --- New example using filtered preload ---
@@ -213,5 +223,8 @@ func main() {
 	filteredAuthors, err := filteredRepo.Find(context.Background(), map[string]any{
 		"aID": []int{1},
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 	fmt.Println("Filtered Preload Example:", filteredAuthors, err)
 }

@@ -3,7 +3,7 @@ package squealx
 import (
 	"context"
 	"database/sql/driver"
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 	"strings"
 	"testing"
 	"time"

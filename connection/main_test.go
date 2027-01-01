@@ -98,13 +98,13 @@ func TestFromConfigRejectsUnsafePrivateMemoryPool(t *testing.T) {
 	}
 }
 
-func TestFromConfigZeroIdleClosesReleasedConnection(t *testing.T) {
+func TestFromConfigNoIdleClosesReleasedConnection(t *testing.T) {
 	db, _, err := FromConfig(squealx.Config{
 		Driver:      "sqlite",
 		Database:    filepath.Join(t.TempDir(), "zero-idle.sqlite"),
 		Key:         "connection-zero-idle-test",
 		MaxOpenCons: 2,
-		MaxIdleCons: 0,
+		MaxIdleCons: squealx.PoolNoIdle,
 	})
 	if err != nil {
 		t.Fatal(err)

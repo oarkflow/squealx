@@ -1,18 +1,18 @@
 module examples
 
-go 1.26
+go 1.26.0
 
 require (
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/jackc/pgx/v5 v5.12.0
 	github.com/jedib0t/go-pretty/v6 v6.8.3
+	github.com/oarkflow/cqlite v1.0.1
 	github.com/oarkflow/squealx v0.1.0
 	github.com/oarkflow/squealx/drivers/cqlite v0.1.0
 	github.com/oarkflow/squealx/drivers/mysql v0.1.0
 	github.com/oarkflow/squealx/drivers/postgres v0.1.0
 	github.com/oarkflow/squealx/drivers/sqlite v0.1.0
 	github.com/oarkflow/squealx/jsonbq v0.1.0
-	github.com/oarkflow/cqlite v1.0.0
 	modernc.org/sqlite v1.62.0
 )
 
@@ -44,6 +44,7 @@ require (
 	github.com/oarkflow/jet v0.0.4 // indirect
 	github.com/oarkflow/zlog v0.0.4 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

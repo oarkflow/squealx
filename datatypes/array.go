@@ -2,7 +2,7 @@ package datatypes
 
 import (
 	"database/sql/driver"
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 )
 
 // Array[T] is a slice stored as a JSON array. NULL handling: a nil Array

@@ -2,7 +2,7 @@ package squealx
 
 import (
 	"bytes"
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 	"testing"
 )
 

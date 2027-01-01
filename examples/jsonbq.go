@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"examples/internal/exampledb"
 	"fmt"
 	"log"
 	"os"
@@ -14,9 +15,11 @@ import (
 
 // Example domain models
 type Athlete struct {
-	ID        int       `db:"id"`
-	Data      string    `db:"data"` // JSONB column
-	CreatedAt time.Time `db:"created_at"`
+	ID            int       `db:"id"`
+	EncryptedData []byte    `db:"encrypted_data"`
+	DataHMAC      []byte    `db:"data_hmac"`
+	Data          string    `db:"data"` // JSONB column
+	CreatedAt     time.Time `db:"created_at"`
 }
 
 type AthleteData struct {
@@ -35,7 +38,7 @@ type DecryptedAthleteContact struct {
 
 func main() {
 	// Connect to database
-	db := jsonbq.MustOpen("postgres://postgres:postgres@localhost/pipeline_platform?sslmode=disable",
+	db := jsonbq.MustOpen(exampledb.Postgres("postgres://postgres:postgres@localhost/pipeline_platform?sslmode=disable"),
 		"data", // JSONB column name
 		"test",
 	)
@@ -186,7 +189,7 @@ func main() {
 			activeExpr.Eq(true),
 			ppgExpr.Gt(20),
 		).
-		OrderByDesc("data->>'name'").
+		OrderByExprDesc(jsonbq.At("name").Text()).
 		Limit(10).
 		Exec(&specificAthletes)
 	if err != nil {
@@ -602,9 +605,9 @@ func main() {
 	}
 	var sportCounts []SportCount
 	err = db.Query().
-		Select("data->>'sport' as sport", "COUNT(*) as count").
+		SelectExpr(jsonbq.At("sport").Text().As("sport"), jsonbq.Raw("COUNT(*)").As("count")).
 		From("athletes").
-		GroupBy("data->>'sport'").
+		GroupByExpr(jsonbq.At("sport").Text()).
 		Having(jsonbq.Raw("COUNT(*)").Gt(5)).
 		Exec(&sportCounts)
 	if err != nil {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"examples/internal/exampledb"
 	"fmt"
 
 	"github.com/oarkflow/squealx"
@@ -8,7 +9,10 @@ import (
 )
 
 func main() {
-	db, err := postgres.Open("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable", "test")
+	// These SQL templates are trusted files shipped with the example.
+	squealx.EnableTemplateRendering(true)
+	defer squealx.EnableTemplateRendering(false)
+	db, err := postgres.Open(exampledb.Postgres("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable"), "test")
 	if err != nil {
 		panic(err)
 	}

@@ -14,6 +14,7 @@ import (
 	"examples/processgate/scope"
 	"fmt"
 	"log"
+	"os"
 
 	"github.com/oarkflow/squealx/drivers/postgres"
 	"github.com/oarkflow/squealx/hooks"
@@ -65,8 +66,7 @@ type Notification struct {
 // ── main ──────────────────────────────────────────────────────────────────────
 
 func main() {
-	dsn := "postgres://postgres:postgres@localhost/processgate"
-	// dsn := os.Getenv("PG_DSN")
+	dsn := os.Getenv("PG_DSN")
 	if dsn == "" {
 		fmt.Println("Set PG_DSN, e.g. PG_DSN='postgres://user:pass@localhost/processgate'")
 		return
@@ -92,8 +92,7 @@ func main() {
 }
 
 func update() {
-	dsn := "postgres://postgres:postgres@localhost/processgate"
-	// dsn := os.Getenv("PG_DSN")
+	dsn := os.Getenv("PG_DSN")
 	if dsn == "" {
 		fmt.Println("Set PG_DSN, e.g. PG_DSN='postgres://user:pass@localhost/processgate'")
 		return

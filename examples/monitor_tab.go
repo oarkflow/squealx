@@ -1,6 +1,7 @@
 package main
 
 import (
+	"examples/internal/exampledb"
 	"fmt"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/oarkflow/squealx/drivers/postgres"
@@ -10,7 +11,7 @@ import (
 )
 
 func main() {
-	db, err := postgres.Open("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable", "test")
+	db, err := postgres.Open(exampledb.Postgres("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable"), "test")
 	if err != nil {
 		panic(err)
 	}
@@ -29,7 +30,9 @@ func main() {
 		}
 
 		fmt.Print("Enter the table name to view (or type 'exit' to quit): ")
-		fmt.Scanln(&choice)
+		if _, err := fmt.Scanln(&choice); err != nil {
+			return
+		}
 
 		// Normalize choice to avoid issues with whitespace
 		choice = strings.TrimSpace(choice)

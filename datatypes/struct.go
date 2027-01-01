@@ -2,7 +2,7 @@ package datatypes
 
 import (
 	"database/sql/driver"
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 )
 
 // Struct[T] represents a value of type T stored as JSON. NULL handling:

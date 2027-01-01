@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/csv"
 	"errors"
+	"github.com/oarkflow/squealx/json"
+	"io"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -545,5 +549,117 @@ func TestPreloadedCursorCloseReleasesReferences(t *testing.T) {
 	}
 	if err := cursor.Close(); err != nil || rows.closeCalls != 1 {
 		t.Fatalf("second close: err=%v close calls=%d", err, rows.closeCalls)
+	}
+}
+
+// slowRowsDriver yields rows one at a time with a pause between them, to
+// check that sinks deliver each row promptly instead of waiting for a full
+// buffer.
+type slowRowsRows struct {
+	i     int
+	pause time.Duration
+}
+
+func (*slowRowsRows) Columns() []string { return []string{"id"} }
+func (*slowRowsRows) Close() error      { return nil }
+func (r *slowRowsRows) Next(dest []driver.Value) error {
+	if r.i >= 3 {
+		return io.EOF
+	}
+	if r.i > 0 {
+		time.Sleep(r.pause)
+	}
+	r.i++
+	dest[0] = int64(r.i)
+	return nil
+}
+
+type slowRowsDrv struct{}
+type slowRowsConn struct{}
+type slowRowsStmt struct{}
+
+func (slowRowsDrv) Open(string) (driver.Conn, error)     { return slowRowsConn{}, nil }
+func (slowRowsConn) Prepare(string) (driver.Stmt, error) { return slowRowsStmt{}, nil }
+func (slowRowsConn) Close() error                        { return nil }
+func (slowRowsConn) Begin() (driver.Tx, error)           { return nil, io.EOF }
+func (slowRowsStmt) Close() error                        { return nil }
+func (slowRowsStmt) NumInput() int                       { return -1 }
+func (slowRowsStmt) Exec([]driver.Value) (driver.Result, error) {
+	return driver.RowsAffected(0), nil
+}
+func (slowRowsStmt) Query([]driver.Value) (driver.Rows, error) {
+	return &slowRowsRows{pause: 250 * time.Millisecond}, nil
+}
+
+type stampWriter struct {
+	mu    sync.Mutex
+	start time.Time
+	at    []time.Duration
+}
+
+func (w *stampWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.at = append(w.at, time.Since(w.start))
+	return len(p), nil
+}
+
+func TestSinksFlushSlowStreamsPromptly(t *testing.T) {
+	sql.Register("squealx-slow-rows", slowRowsDrv{})
+	db, err := Open("squealx-slow-rows", "", "slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for name, run := range map[string]func(io.Writer, *Rows) error{
+		"jsonl": func(w io.Writer, r *Rows) error { _, err := WriteJSONLines(context.Background(), w, r); return err },
+		"csv":   func(w io.Writer, r *Rows) error { _, err := WriteCSV(context.Background(), w, r, false); return err },
+	} {
+		rows, err := db.Queryx("select id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &stampWriter{start: time.Now()}
+		if err := run(w, rows); err != nil {
+			t.Fatal(err)
+		}
+		// Rows are produced at ~0, 250 and 500ms. Each must reach the writer
+		// before the next is produced: three separate writes, the first well
+		// before 250ms, rather than a single write at the end.
+		if len(w.at) < 3 {
+			t.Fatalf("%s: rows were held back: writes at %v", name, w.at)
+		}
+		if w.at[0] > 200*time.Millisecond {
+			t.Fatalf("%s: first row delivered late: %v", name, w.at)
+		}
+	}
+}
+
+// The in-package CSV encoder must agree byte for byte with encoding/csv.
+func TestCSVEncoderMatchesEncodingCSV(t *testing.T) {
+	fields := []string{"", "a", "a,b", `a"b`, "a\nb", "a\r\nb", " lead", "trail ", "\tx", `\.`, `\.x`,
+		"\u00a0nbsp", "\u0085nel", "héllo", "日本語", `"`, `""`, ",", "\n", "0", "1.5e+10", "-", "a b"}
+	for _, a := range fields {
+		for _, b := range fields {
+			var want bytes.Buffer
+			cw := csv.NewWriter(&want)
+			if err := cw.Write([]string{a, b}); err != nil {
+				t.Fatal(err)
+			}
+			cw.Flush()
+			var line, scratch []byte
+			for i, f := range []string{a, b} {
+				if i > 0 {
+					line = append(line, ',')
+				}
+				start := len(line)
+				line = append(line, f...)
+				line, scratch = quoteCSVField(line, start, scratch)
+			}
+			line = append(line, '\n')
+			if !bytes.Equal(line, want.Bytes()) {
+				t.Fatalf("fields %q,%q: got %q want %q", a, b, line, want.Bytes())
+			}
+		}
 	}
 }

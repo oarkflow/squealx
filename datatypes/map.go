@@ -2,7 +2,7 @@ package datatypes
 
 import (
 	"database/sql/driver"
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 )
 
 // Map[K, V] is a map stored as a JSON object. NULL handling: a nil Map is

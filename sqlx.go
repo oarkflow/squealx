@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 
 	"github.com/oarkflow/date"
 
@@ -786,9 +786,16 @@ func (db *DB) ExecWithReturnContext(ctx context.Context, query string, args any)
 
 	var pkValue any
 	if isInsert {
-		pkValue, err = db.extractPK(primaryKey, args)
-		if err != nil {
-			pkValue, err = result.LastInsertId()
+		// A generated key takes precedence over a zero or stale destination
+		// field. Drivers without generated IDs fall back to the supplied key.
+		generated, generatedErr := result.LastInsertId()
+		if generatedErr == nil && generated != 0 {
+			pkValue = generated
+		} else {
+			pkValue, err = db.extractPK(primaryKey, args)
+			if err != nil && generatedErr != nil {
+				err = errors.Join(err, generatedErr)
+			}
 		}
 	} else if isUpdate {
 		pkValue, err = db.extractPK(primaryKey, args)

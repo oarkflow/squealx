@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 
 	"github.com/oarkflow/date"
 )

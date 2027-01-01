@@ -6,21 +6,102 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
-	"encoding/csv"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/oarkflow/squealx/json"
 	"io"
 	"math"
 	"reflect"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
+// Match encoding/json's replacement spelling across supported Go toolchains.
+// Compute it once; valid UTF-8 stays on the allocation-free fast path.
+var jsonInvalidUTF8 = func() string {
+	b, _ := json.Marshal(string([]byte{0xff}))
+	return string(b[1 : len(b)-1])
+}()
+
 // sinkFlushEvery is the number of rows between explicit flushes of sink writers.
 const sinkFlushEvery = 512
+
+// sinkFlushInterval bounds how long a written row may sit in a sink buffer.
+// Without it a slow producer (a live feed, a long-polling query) would leave
+// rows unsent until enough more had accumulated to fill the buffer.
+const sinkFlushInterval = 100 * time.Millisecond
+
+// pacedWriter is a 64 KiB buffered writer that also flushes on a timer: data
+// written is sent at most sinkFlushInterval later even while the caller is
+// blocked waiting for the next row. Calls into the underlying writer are
+// serialized by mu, so it is never used concurrently, and stop guarantees no
+// flush runs after it returns.
+type pacedWriter struct {
+	mu      sync.Mutex
+	bw      *bufio.Writer
+	timer   *time.Timer
+	armed   bool
+	stopped bool
+	err     error
+}
+
+func newPacedWriter(w io.Writer) *pacedWriter {
+	p := &pacedWriter{bw: bufio.NewWriterSize(w, 64*1024)}
+	p.timer = time.AfterFunc(time.Hour, p.onTimer)
+	p.timer.Stop()
+	return p
+}
+
+func (p *pacedWriter) onTimer() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.armed = false
+	if p.stopped || p.err != nil {
+		return
+	}
+	p.err = p.bw.Flush()
+}
+
+func (p *pacedWriter) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil {
+		return 0, p.err
+	}
+	n, err := p.bw.Write(b)
+	if err != nil {
+		p.err = err
+		return n, err
+	}
+	if !p.armed && p.bw.Buffered() > 0 {
+		p.armed = true
+		p.timer.Reset(sinkFlushInterval)
+	}
+	return n, nil
+}
+
+// Flush writes out buffered data and returns the first error the writer has
+// seen, including one from a timer flush.
+func (p *pacedWriter) Flush() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err == nil {
+		p.err = p.bw.Flush()
+	}
+	return p.err
+}
+
+// stop cancels the timer; no timer flush runs after it returns.
+func (p *pacedWriter) stop() {
+	p.mu.Lock()
+	p.stopped = true
+	p.timer.Stop()
+	p.mu.Unlock()
+}
 
 // sinkScanner holds a reusable set of scan targets so that streaming a result
 // set allocates no per-row target slices and never holds more than one row.
@@ -134,10 +215,9 @@ func appendJSONString(dst []byte, s string) ([]byte, error) {
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
-			// encoding/json replaces each invalid UTF-8 byte with the
-			// six-byte escape \ufffd, not a literal U+FFFD.
+			// Match the active encoding/json implementation for invalid UTF-8.
 			dst = append(dst, s[start:i]...)
-			dst = append(dst, `\ufffd`...)
+			dst = append(dst, jsonInvalidUTF8...)
 			i++
 			start = i
 			continue
@@ -179,7 +259,7 @@ func appendJSONBytes(dst, data []byte) []byte {
 		r, size := utf8.DecodeRune(data[i:])
 		if r == utf8.RuneError && size == 1 {
 			dst = append(dst, data[start:i]...)
-			dst = append(dst, `\ufffd`...)
+			dst = append(dst, jsonInvalidUTF8...)
 			i++
 			start = i
 			continue
@@ -261,7 +341,8 @@ func WriteJSONLines(ctx context.Context, w io.Writer, rows *Rows) (written int64
 		}
 		keys[i] = append(k, ':')
 	}
-	bw := bufio.NewWriterSize(w, 64*1024)
+	bw := newPacedWriter(w)
+	defer bw.stop()
 	var n int64
 	var line []byte
 	for {
@@ -302,6 +383,31 @@ func WriteJSONLines(ctx context.Context, w io.Writer, rows *Rows) (written int64
 	closeErr := rows.Close()
 	rowsClosed = true
 	return n, errors.Join(flushErr, closeErr)
+}
+
+// appendCSVField appends the CSV text of v (before CSV quoting) to dst.
+func appendCSVField(dst []byte, v any) []byte {
+	switch x := v.(type) {
+	case nil:
+		return dst
+	case []byte:
+		if utf8.Valid(x) {
+			return append(dst, x...)
+		}
+		return base64.StdEncoding.AppendEncode(dst, x)
+	case string:
+		return append(dst, x...)
+	case time.Time:
+		return x.AppendFormat(dst, time.RFC3339Nano)
+	case bool:
+		return strconv.AppendBool(dst, x)
+	case int64:
+		return strconv.AppendInt(dst, x, 10)
+	case float64:
+		return strconv.AppendFloat(dst, x, 'g', -1, 64)
+	default:
+		return fmt.Append(dst, x)
+	}
 }
 
 func csvField(v any) (string, error) {
@@ -354,56 +460,96 @@ func WriteCSV(ctx context.Context, w io.Writer, rows *Rows, header bool) (writte
 	if err != nil {
 		return 0, err
 	}
-	cw := csv.NewWriter(w)
+	pw := newPacedWriter(w)
+	defer pw.stop()
+	var line, scratch []byte
 	if header {
-		if err := cw.Write(sc.cols); err != nil {
+		for i, c := range sc.cols {
+			if i > 0 {
+				line = append(line, ',')
+			}
+			start := len(line)
+			line = append(line, c...)
+			line, scratch = quoteCSVField(line, start, scratch)
+		}
+		line = append(line, '\n')
+		if _, err := pw.Write(line); err != nil {
 			return 0, err
 		}
 	}
-	rec := make([]string, len(sc.cols))
 	var n int64
 	for {
 		if err := ctx.Err(); err != nil {
-			cw.Flush()
-			return n, errors.Join(err, cw.Error())
+			return n, errors.Join(err, pw.Flush())
 		}
 		if !rows.Next() {
 			break
 		}
 		if err := sc.scan(rows); err != nil {
-			cw.Flush()
-			return n, errors.Join(err, cw.Error())
+			return n, errors.Join(err, pw.Flush())
 		}
+		line = line[:0]
 		for i, v := range sc.vals {
-			if rec[i], err = csvField(v); err != nil {
-				cw.Flush()
-				return n, errors.Join(err, cw.Error())
+			if i > 0 {
+				line = append(line, ',')
 			}
+			start := len(line)
+			line = appendCSVField(line, v)
+			line, scratch = quoteCSVField(line, start, scratch)
 		}
-		if err := cw.Write(rec); err != nil {
+		line = append(line, '\n')
+		if _, err := pw.Write(line); err != nil {
 			return n, err
 		}
 		n++
 		if n%sinkFlushEvery == 0 {
-			cw.Flush()
-			if err := cw.Error(); err != nil {
+			if err := pw.Flush(); err != nil {
 				return n, err
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		cw.Flush()
-		return n, errors.Join(err, cw.Error())
+		return n, errors.Join(err, pw.Flush())
 	}
-	cw.Flush()
-	if err := cw.Error(); err != nil {
-		closeErr := rows.Close()
-		rowsClosed = true
-		return n, errors.Join(err, closeErr)
-	}
+	flushErr := pw.Flush()
 	closeErr := rows.Close()
 	rowsClosed = true
-	return n, errors.Join(cw.Error(), closeErr)
+	return n, errors.Join(flushErr, closeErr)
+}
+
+// csvNeedsQuotes reports whether a field must be quoted, with the same rules
+// as encoding/csv's Writer for a ',' delimiter.
+func csvNeedsQuotes(f []byte) bool {
+	if len(f) == 0 {
+		return false
+	}
+	if len(f) == 2 && f[0] == '\\' && f[1] == '.' {
+		return true
+	}
+	for _, c := range f {
+		if c == ',' || c == '"' || c == '\r' || c == '\n' {
+			return true
+		}
+	}
+	r, _ := utf8.DecodeRune(f)
+	return unicode.IsSpace(r)
+}
+
+// quoteCSVField quotes line[start:] in place if it needs it. scratch is a
+// reusable buffer that is returned, possibly grown.
+func quoteCSVField(line []byte, start int, scratch []byte) ([]byte, []byte) {
+	if !csvNeedsQuotes(line[start:]) {
+		return line, scratch
+	}
+	scratch = append(scratch[:0], line[start:]...)
+	line = append(line[:start], '"')
+	for _, c := range scratch {
+		if c == '"' {
+			line = append(line, '"')
+		}
+		line = append(line, c)
+	}
+	return append(line, '"'), scratch
 }
 
 // WriteMapCursorJSONLines streams a map cursor to w as JSON lines. Keys are
@@ -429,7 +575,8 @@ func WriteMapCursorJSONLines(ctx context.Context, w io.Writer, c *Cursor[map[str
 			}
 		}
 	}()
-	bw := bufio.NewWriterSize(w, 64*1024)
+	bw := newPacedWriter(w)
+	defer bw.stop()
 	keys := make([]string, 0, len(c.columns))
 	seen := make(map[string]struct{}, len(c.columns))
 	for _, column := range c.columns {
@@ -440,6 +587,11 @@ func WriteMapCursorJSONLines(ctx context.Context, w io.Writer, c *Cursor[map[str
 		keys = append(keys, column)
 	}
 	sort.Strings(keys)
+	encodedKeys := make([][]byte, len(keys))
+	for i, key := range keys {
+		encoded, _ := appendJSONString(nil, key)
+		encodedKeys[i] = append(encoded, ':')
+	}
 	var n int64
 	var line []byte
 	for {
@@ -455,8 +607,7 @@ func WriteMapCursorJSONLines(ctx context.Context, w io.Writer, c *Cursor[map[str
 			if i > 0 {
 				line = append(line, ',')
 			}
-			line, _ = appendJSONString(line, key)
-			line = append(line, ':')
+			line = append(line, encodedKeys[i]...)
 			var err error
 			line, err = appendJSONValue(line, m[key])
 			if err != nil {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"examples/internal/exampledb"
 	"fmt"
 	log2 "log"
 	"time"
@@ -11,7 +12,7 @@ import (
 )
 
 func main() {
-	masterDSN := "host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable"
+	masterDSN := exampledb.Postgres("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable")
 	db, err := postgres.Open(masterDSN, "id")
 	if err != nil {
 		log2.Fatal(err)

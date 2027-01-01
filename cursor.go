@@ -24,15 +24,12 @@ var (
 type CursorConfig struct {
 	MaxRows  int64
 	KeepOpen bool
-	// FetchSize, when > 0 and the DB's driver is PostgreSQL (lib/pq, pgx, or
-	// a common cloud variant), opens the cursor as a named server-side
-	// cursor (DECLARE ... CURSOR FOR, paged with FETCH FORWARD FetchSize)
-	// instead of a plain query. This matters specifically for PostgreSQL:
-	// its drivers fetch a query's full result set server-side before the
-	// first row is returned, unlike go-sql-driver/mysql, which already
-	// streams rows without this problem — FetchSize has no effect for
-	// MySQL or any other driver, since there's no equivalent buffering to
-	// avoid there.
+	// FetchSize, when > 0 for PostgreSQL, uses a transaction-owned server
+	// cursor and requests up to this many rows per FETCH. Other drivers ignore
+	// it. Fetching in batches controls transport batch size, not the memory
+	// needed by the server's query plan (for example, a sort or aggregation).
+	// Ordinary database/sql rows already support incremental consumption;
+	// driver buffering and query execution costs remain driver-dependent.
 	FetchSize int
 }
 
@@ -80,6 +77,7 @@ type Cursor[T any] struct {
 	valueValue     reflect.Value
 	scanArgs       []any
 	columns        []string
+	mapKeys        []reflect.Value
 	colTypes       []*sql.ColumnType
 	rawValues      []any
 	objectContext  reflectx.ObjectContext
@@ -109,8 +107,14 @@ func QueryCursorConfig[T any](ctx context.Context, db *DB, config CursorConfig, 
 		ctx = context.Background()
 	}
 	if config.FetchSize > 0 && isPostgresDriver(db.driverName) {
-		raw, err := openPostgresFetchCursorRows(ctx, db, query, args, config.FetchSize)
-		rows, err := wrapRows(raw, err, db.Mapper, db.unsafe)
+		query, err := SanitizeQuery(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := handleTwo(func(query string, args []any) (*Rows, error) {
+			raw, err := openPostgresFetchCursorRows(ctx, db, query, args, config.FetchSize)
+			return wrapRows(raw, err, db.Mapper, db.unsafe)
+		}, db, ctx, query, args...)
 		return openCursorConfig[T](rows, err, config)
 	}
 	rows, err := db.QueryxContext(ctx, query, args...)
@@ -234,6 +238,10 @@ func (c *Cursor[T]) prepare() error {
 		}
 		c.colTypes = colTypes
 		c.mode = cursorMap
+		c.mapKeys = make([]reflect.Value, len(c.columns))
+		for i, column := range c.columns {
+			c.mapKeys[i] = reflect.ValueOf(column).Convert(c.baseType.Key())
+		}
 		if c.valueValue.IsNil() {
 			c.valueValue.Set(reflect.MakeMapWithSize(c.baseType, len(c.columns)))
 		}
@@ -355,7 +363,7 @@ func (c *Cursor[T]) materializeMap() error {
 		if err != nil {
 			return fmt.Errorf("column %q: %w", column, err)
 		}
-		c.valueValue.SetMapIndex(reflect.ValueOf(column), value)
+		c.valueValue.SetMapIndex(c.mapKeys[i], value)
 	}
 	return nil
 }
@@ -514,10 +522,12 @@ func (c *Cursor[T]) closeInternal() error {
 	c.rawValues = nil
 	c.scanArgs = nil
 	c.colTypes = nil
+	c.mapKeys = nil
 	c.mapper = nil
 	c.baseType = nil
 	c.objectContext.NewRow(reflect.Value{})
-	clear(c.columns)
+	// c.columns aliases the slice the driver returned from Columns; it may be
+	// shared with other queries, so drop the reference without writing to it.
 	c.columns = nil
 	if c.valueValue.IsValid() {
 		// Release the last decoded row promptly. Value is documented as valid

@@ -10,8 +10,8 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"github.com/oarkflow/squealx/json"
 	"io"
 	"strings"
 )

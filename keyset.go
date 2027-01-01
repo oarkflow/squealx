@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/oarkflow/squealx/json"
 	"io"
 	"reflect"
 	"strconv"
@@ -166,7 +166,7 @@ func keysetJSONStringSize(value string) int {
 		} else {
 			r, width := utf8.DecodeRuneInString(value[i:])
 			if r == utf8.RuneError && width == 1 {
-				added = 6 // encoding/json replaces each invalid UTF-8 byte with \ufffd
+				added = len(jsonInvalidUTF8)
 				i++
 			} else {
 				if r == '\u2028' || r == '\u2029' {

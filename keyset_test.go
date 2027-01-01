@@ -2,8 +2,8 @@ package squealx
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"errors"
+	"github.com/oarkflow/squealx/json"
 	"strings"
 	"testing"
 )

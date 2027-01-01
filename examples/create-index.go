@@ -1,6 +1,7 @@
 package main
 
 import (
+	"examples/internal/exampledb"
 	"fmt"
 	"github.com/oarkflow/squealx/drivers/postgres"
 	"log"
@@ -228,7 +229,7 @@ CREATE INDEX idx_client ON facilities (client_disposition_name);
 `
 
 func main() {
-	db, err := postgres.Open("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable", "index")
+	db, err := postgres.Open(exampledb.Postgres("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable"), "index")
 	if err != nil {
 		log.Fatalln(err)
 	}
@@ -241,9 +242,14 @@ func main() {
 
 	defer f.Close()
 
+	failed := false
 	for _, index := range indexes {
+		if strings.TrimSpace(index) == "" {
+			continue
+		}
 		_, err := db.Exec(strings.TrimSpace(index))
 		if err != nil {
+			failed = true
 			er := err.Error()
 			results[er] = append(results[er], index)
 		} else {
@@ -260,4 +266,9 @@ func main() {
 			}
 		}
 	}
+	if failed {
+		_ = f.Close()
+		log.Fatal("one or more index statements failed; see indexes.sql")
+	}
+
 }

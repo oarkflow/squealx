@@ -25,13 +25,9 @@ var pgFetchCursorSeq atomic.Uint64
 
 // postgresFetchRows is an SQLRows backed by a named server-side PostgreSQL
 // cursor (DECLARE ... CURSOR FOR, paged with FETCH FORWARD), used when a
-// CursorConfig.FetchSize is set. Unlike a plain Query — which lib/pq and pgx's
-// simple/extended query protocol fetch into memory on the server and hand
-// back in one piece before the first row is available — this bounds both
-// server- and client-side memory to roughly FetchSize rows at a time, the way
-// JDBC's fetchSize/useCursorFetch does for Slick. It owns the transaction the
-// cursor lives in and always rolls it back on Close (safe for a read-only
-// cursor; nothing written needs to persist).
+// CursorConfig.FetchSize is set. It owns the transaction and rolls it back
+// on Close, which also releases the server cursor. The query plan can still
+// require server-side materialization independently of the fetch size.
 type postgresFetchRows struct {
 	tx        SQLTx
 	ctx       context.Context
@@ -71,8 +67,11 @@ func openPostgresFetchCursorRows(ctx context.Context, db *DB, query string, args
 
 func (r *postgresFetchRows) fetchNextBatch() error {
 	if r.batch != nil {
-		_ = r.batch.Close()
+		err := r.batch.Close()
 		r.batch = nil
+		if err != nil {
+			return err
+		}
 	}
 	r.batchRows = 0
 	rows, err := r.tx.QueryContext(r.ctx, fmt.Sprintf("FETCH FORWARD %d FROM %s", r.fetchSize, r.name))
@@ -147,11 +146,12 @@ func (r *postgresFetchRows) finish() {
 	r.finished = true
 	r.done = true
 	if r.batch != nil {
-		_ = r.batch.Close()
+		r.err = joinCloseError(r.err, r.batch.Close())
 		r.batch = nil
 	}
-	_, _ = r.tx.ExecContext(r.ctx, fmt.Sprintf("CLOSE %s", r.name))
-	if err := r.tx.Rollback(); err != nil && r.err == nil && !errors.Is(err, sql.ErrTxDone) {
-		r.err = err
+	// ROLLBACK closes the cursor too; a separate CLOSE adds a round trip and
+	// cannot succeed once the query context has been canceled.
+	if err := r.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		r.err = joinCloseError(r.err, err)
 	}
 }

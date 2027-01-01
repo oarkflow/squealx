@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"examples/internal/exampledb"
 	"fmt"
 	"github.com/oarkflow/squealx"
 	"github.com/oarkflow/squealx/drivers/postgres"
@@ -117,7 +118,7 @@ func (l *DBLogger) QueryHook(ctx context.Context, query string, args ...interfac
 }
 
 func main() {
-	db, err := postgres.Open("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable", "test")
+	db, err := postgres.Open(exampledb.Postgres("host=localhost user=postgres password=postgres dbname=clear_dev sslmode=disable"), "test")
 	if err != nil {
 		log.Fatalln(err)
 	}
@@ -164,6 +165,6 @@ SELECT DISTINCT v.encounter_id, v.DOS, v.DOB, v.patient_name, v.patient_fin, v.p
 	var results []map[string]any
 	err = db.Select(&results, query)
 	if err != nil {
-		log.Printf("Failed to execute query: %v\n", err)
+		log.Fatalf("Failed to execute query: %v\n", err)
 	}
 }

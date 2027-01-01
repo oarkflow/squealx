@@ -1,7 +1,7 @@
 package jsonbq
 
 import (
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 	"strings"
 )
 

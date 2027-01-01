@@ -5,7 +5,7 @@ package sqltoken
 import (
 	"fmt"
 
-	"encoding/json"
+	"github.com/oarkflow/squealx/json"
 )
 
 const _TokenTypeName = "CommentWhitespaceQuestionMarkAtSignDollarNumberColonWordLiteralIdentifierAtWordNumberSemicolonPunctuationWordOther"

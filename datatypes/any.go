@@ -2,8 +2,8 @@ package datatypes
 
 import (
 	"database/sql/driver"
-	"encoding/json"
 	"fmt"
+	"github.com/oarkflow/squealx/json"
 )
 
 // Any is a raw JSON value. NULL handling: a nil or empty Any is SQL NULL

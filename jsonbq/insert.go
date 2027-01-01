@@ -3,8 +3,8 @@ package jsonbq
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
+	"github.com/oarkflow/squealx/json"
 
 	sqlx "github.com/oarkflow/squealx"
 )

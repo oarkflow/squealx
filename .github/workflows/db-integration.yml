@@ -16,7 +16,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: go.work
           cache: true
           cache-dependency-path: go.sum
 
@@ -35,7 +35,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: go.work
           cache: true
           cache-dependency-path: go.sum
 
@@ -57,20 +57,14 @@ jobs:
           cache: true
           cache-dependency-path: examples/go.sum
 
-      - name: Test example subpackages
+      - name: Check example module and execute self-contained demos
         working-directory: examples
+        env:
+          GOWORK: "off"
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-          go test ./jsonbq_report_minimal ./processgate ./processgate/scope ./readme_tour ./repository_complete -count=1
-
-      - name: Build top-level example programs
-        working-directory: examples
-        run: |
-          for file in *.go; do
-            echo "building ${file}"
-            go build -o "/tmp/squealx-example-${file%.go}" "./${file}"
-          done
+          bash test.sh
 
   resource-scope-db-integration:
     runs-on: ubuntu-latest
@@ -105,13 +99,14 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: go.work
           cache: true
           cache-dependency-path: go.sum
 
       - name: Run resource scope DB integration tests
-        working-directory: hooks
+        working-directory: integration
         env:
+          GOWORK: "off"
           RUN_DB_INTEGRATION: "1"
           MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/test?parseTime=true"
           POSTGRES_DSN: "host=localhost port=5432 user=postgres password=postgres dbname=tests sslmode=disable"
@@ -119,3 +114,9 @@ jobs:
           SQLSERVER_DSN: "sqlserver://sa:YourStrong!Passw0rd@127.0.0.1:1433?database=test&encrypt=disable"
           SQLSERVER_MASTER_DSN: "sqlserver://sa:YourStrong!Passw0rd@127.0.0.1:1433?database=master&encrypt=disable"
         run: go test . -tags=integration -run TestResourceScope_Integration_MySQL_Postgres_SQLServer -v -count=1
+
+      - name: Live streaming and write-return regression tests
+        env:
+          SQUEALX_POSTGRES_TEST_DSN: "host=localhost port=5432 user=postgres password=postgres dbname=tests sslmode=disable"
+          SQUEALX_MYSQL_TEST_DSN: "root:root@tcp(127.0.0.1:3306)/test?parseTime=true"
+        run: go test -race ./drivers/postgres/... ./drivers/mysql/... -count=1

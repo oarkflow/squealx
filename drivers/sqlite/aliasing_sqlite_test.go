@@ -83,3 +83,23 @@ func TestSelectSliceLenientPointers(t *testing.T) {
 	}
 	checkPtrRows(t, rows)
 }
+
+func TestCursorNamedStringMapKeys(t *testing.T) {
+	type column string
+	db := setupPtrDB(t)
+	c, err := squealx.QueryCursor[map[column]any](context.Background(), db, "SELECT id,name FROM p ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var got []map[column]any
+	for c.Next() {
+		got = append(got, c.Copy())
+	}
+	if err := c.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0]["name"] != "a" || got[1]["name"] != nil || got[2]["name"] != "c" {
+		t.Fatalf("named map keys: %v", got)
+	}
+}
