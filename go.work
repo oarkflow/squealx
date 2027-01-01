@@ -1,7 +1,7 @@
 go 1.26.0
 
 // Local development workspace for the nine published modules. It makes every
-// submodule build against this checkout instead of the published v0.1.0 pins
+// submodule build against this checkout instead of the published v0.1.1 pins
 // in their go.mod files. Published go.mod files intentionally carry NO
 // replace directives (a replace to ../.. would break consumers); release
 // tagging is lockstep, see scripts/release.sh.
@@ -11,7 +11,7 @@ go 1.26.0
 //
 // go.work/go.work.sum are excluded from module zips by the Go toolchain and
 // do not affect consumers. Use GOWORK=off to reproduce a consumer build
-// (requires the v0.1.0 tags to exist; see scripts/release.sh).
+// (requires the v0.1.1 tags to exist; see scripts/release.sh).
 
 use (
 	.
@@ -26,23 +26,23 @@ use (
 )
 
 // Workspace-level replaces: required so the workspace builds before the
-// v0.1.0 tags exist (otherwise the module graph tries to fetch
-// github.com/oarkflow/squealx@v0.1.0). These live only in go.work, never in
+// v0.1.1 tags exist (otherwise the module graph tries to fetch
+// github.com/oarkflow/squealx@v0.1.1). These live only in go.work, never in
 // a published go.mod.
-replace github.com/oarkflow/squealx v0.1.0 => .
+replace github.com/oarkflow/squealx v0.1.1 => .
 
-replace github.com/oarkflow/squealx/connection v0.1.0 => ./connection
+replace github.com/oarkflow/squealx/connection v0.1.1 => ./connection
 
-replace github.com/oarkflow/squealx/connection-lite v0.1.0 => ./connection-lite
+replace github.com/oarkflow/squealx/connection-lite v0.1.1 => ./connection-lite
 
-replace github.com/oarkflow/squealx/drivers/cqlite v0.1.0 => ./drivers/cqlite
+replace github.com/oarkflow/squealx/drivers/cqlite v0.1.1 => ./drivers/cqlite
 
-replace github.com/oarkflow/squealx/drivers/mssql v0.1.0 => ./drivers/mssql
+replace github.com/oarkflow/squealx/drivers/mssql v0.1.1 => ./drivers/mssql
 
-replace github.com/oarkflow/squealx/drivers/mysql v0.1.0 => ./drivers/mysql
+replace github.com/oarkflow/squealx/drivers/mysql v0.1.1 => ./drivers/mysql
 
-replace github.com/oarkflow/squealx/drivers/postgres v0.1.0 => ./drivers/postgres
+replace github.com/oarkflow/squealx/drivers/postgres v0.1.1 => ./drivers/postgres
 
-replace github.com/oarkflow/squealx/drivers/sqlite v0.1.0 => ./drivers/sqlite
+replace github.com/oarkflow/squealx/drivers/sqlite v0.1.1 => ./drivers/sqlite
 
-replace github.com/oarkflow/squealx/jsonbq v0.1.0 => ./jsonbq
+replace github.com/oarkflow/squealx/jsonbq v0.1.1 => ./jsonbq

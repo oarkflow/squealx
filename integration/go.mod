@@ -4,10 +4,10 @@ go 1.26.0
 
 require (
 	github.com/go-sql-driver/mysql v1.10.1
-	github.com/oarkflow/squealx v0.1.0
-	github.com/oarkflow/squealx/drivers/mssql v0.1.0
-	github.com/oarkflow/squealx/drivers/mysql v0.1.0
-	github.com/oarkflow/squealx/drivers/postgres v0.1.0
+	github.com/oarkflow/squealx v0.1.1
+	github.com/oarkflow/squealx/drivers/mssql v0.1.1
+	github.com/oarkflow/squealx/drivers/mysql v0.1.1
+	github.com/oarkflow/squealx/drivers/postgres v0.1.1
 )
 
 require (

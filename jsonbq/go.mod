@@ -2,7 +2,7 @@ module github.com/oarkflow/squealx/jsonbq
 
 go 1.24
 
-require github.com/oarkflow/squealx v0.1.0
+require github.com/oarkflow/squealx v0.1.1
 
 require (
 	github.com/oarkflow/date v0.0.5 // indirect

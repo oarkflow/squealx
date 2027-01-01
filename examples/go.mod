@@ -7,12 +7,12 @@ require (
 	github.com/jackc/pgx/v5 v5.12.0
 	github.com/jedib0t/go-pretty/v6 v6.8.3
 	github.com/oarkflow/cqlite v1.0.1
-	github.com/oarkflow/squealx v0.1.0
-	github.com/oarkflow/squealx/drivers/cqlite v0.1.0
-	github.com/oarkflow/squealx/drivers/mysql v0.1.0
-	github.com/oarkflow/squealx/drivers/postgres v0.1.0
-	github.com/oarkflow/squealx/drivers/sqlite v0.1.0
-	github.com/oarkflow/squealx/jsonbq v0.1.0
+	github.com/oarkflow/squealx v0.1.1
+	github.com/oarkflow/squealx/drivers/cqlite v0.1.1
+	github.com/oarkflow/squealx/drivers/mysql v0.1.1
+	github.com/oarkflow/squealx/drivers/postgres v0.1.1
+	github.com/oarkflow/squealx/drivers/sqlite v0.1.1
+	github.com/oarkflow/squealx/jsonbq v0.1.1
 	modernc.org/sqlite v1.62.0
 )
 
